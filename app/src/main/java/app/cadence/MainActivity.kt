@@ -64,8 +64,19 @@ class MainActivity : ComponentActivity() {
                     // Signed out (first launch or after Sign Out) -> sign-in flow; signed in -> the app.
                     val session by container.backend.auth.session.collectAsStateWithLifecycle()
                     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                        AnimatedContent(session != null, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "gate") { signedIn ->
-                            if (signedIn) AppShell(openPlayer.intValue, linkText, linkRequest.intValue) else AuthFlow()
+                        val gateState = when {
+                            session == null -> 0
+                            !settings.permissionsOnboarded -> 1
+                            else -> 2
+                        }
+                        AnimatedContent(gateState, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "gate") { step ->
+                            when (step) {
+                                0 -> AuthFlow()
+                                1 -> app.cadence.feature.auth.PermissionsSetupScreen {
+                                    container.settings.update { it.copy(permissionsOnboarded = true) }
+                                }
+                                else -> AppShell(openPlayer.intValue, linkText, linkRequest.intValue)
+                            }
                         }
                         app.cadence.feature.settings.UpdateDialog()
                     }

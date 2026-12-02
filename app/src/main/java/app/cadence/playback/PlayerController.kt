@@ -72,6 +72,7 @@ class PlayerController(
     private val library: JsonStore<UserLibrary>,
     private val settings: JsonStore<UserSettings>,
     private val scope: CoroutineScope,
+    private val onAudioPlayStarted: () -> Unit = {},
 ) {
     private var controller: MediaController? = null
     private val _state = MutableStateFlow(PlayerState())
@@ -128,6 +129,7 @@ class PlayerController(
         if (!shuffle && tapped != null && !tapped.track.available) return
         val playable = tracks.filter { it.track.available }
         if (playable.isEmpty()) return
+        onAudioPlayStarted()
         stationMode = isStation
         stationFeedId = null
         _state.value = _state.value.copy(
@@ -144,6 +146,7 @@ class PlayerController(
 
     fun togglePlay() = controller?.run {
         if (isPlaying) pause() else {
+            onAudioPlayStarted()
             if (playbackState == Player.STATE_ENDED) seekTo(0)
             // A queue restored at launch is left unprepared so it costs no data until played.
             if (playbackState == Player.STATE_IDLE) prepare()

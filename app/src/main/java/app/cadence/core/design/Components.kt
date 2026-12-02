@@ -101,6 +101,7 @@ interface Navigator {
     fun balance()
     fun dither()
     fun profile()
+    fun videos(kind: String, arg: String, title: String)
     fun back()
 }
 

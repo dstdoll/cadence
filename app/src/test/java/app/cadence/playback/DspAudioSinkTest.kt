@@ -6,8 +6,12 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.audio.AudioSink
 import app.cadence.state.settings.ChannelConfig
 import app.cadence.state.settings.DitherConfig
+import app.cadence.state.settings.EchoConfig
+import app.cadence.state.settings.EqBandSetting
 import app.cadence.state.settings.EqConfig
+import app.cadence.state.settings.PlaybackEffectsConfig
 import app.cadence.state.settings.ReplayGainConfig
+import app.cadence.state.settings.ReverbConfig
 import app.cadence.state.settings.ToneConfig
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -102,5 +106,38 @@ class DspAudioSinkTest {
         assertFalse(dspBypassed(bitPerfectUsb = true, usbOutputConnected = false))
         assertFalse(dspBypassed(bitPerfectUsb = false, usbOutputConnected = true))
         assertEquals(false, dspBypassed(bitPerfectUsb = false, usbOutputConnected = false))
+    }
+
+    @Test
+    fun playbackEffectsProcessIndependentlyAndRespectBypassAndFlush() {
+        val fx = DspSettings(
+            ReplayGainConfig(),
+            ToneConfig(),
+            EqConfig(enabled = true, bands = listOf(EqBandSetting(1000, gainDb = 6f))),
+            ChannelConfig(),
+            DitherConfig(),
+            playbackEffects = PlaybackEffectsConfig(
+                reverb = ReverbConfig(enabled = true, mix = 0.4f, roomSize = 0.6f, damping = 0.4f),
+                echo = EchoConfig(enabled = true, delayMs = 100f, feedback = 0.4f, mix = 0.3f),
+            ),
+        )
+        val bypassedDsp = sink { fx.copy(bypassed = true) }
+        val untouchedBuf = tone()
+        val untouchedBefore = bytes(untouchedBuf)
+        bypassedDsp.handleBuffer(untouchedBuf, 0L, 1)
+        assertArrayEquals(untouchedBefore, bytes(untouchedBuf))
+
+        val activeDsp = sink { fx }
+        val activeBuf = tone()
+        val activeBefore = bytes(activeBuf)
+        activeDsp.handleBuffer(activeBuf, 0L, 1)
+        assertFalse(activeBefore.contentEquals(bytes(activeBuf)))
+
+        // Flush clears echo/reverb tails so silence after flush stays silent.
+        activeDsp.flush()
+        val silence = ByteBuffer.allocate(256 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val silenceBefore = bytes(silence)
+        activeDsp.handleBuffer(silence, 100_000L, 1)
+        assertArrayEquals(silenceBefore, bytes(silence))
     }
 }

@@ -9,18 +9,25 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import app.cadence.playback.dsp.ChannelEngine
 import app.cadence.playback.dsp.DitherEngine
+import app.cadence.playback.dsp.EchoEngine
 import app.cadence.playback.dsp.EqBand
 import app.cadence.playback.dsp.EqEngine
 import app.cadence.playback.dsp.EqShape
+import app.cadence.playback.dsp.FadeEngine
+import app.cadence.playback.dsp.FilterEngine
+import app.cadence.playback.dsp.FilterMode
 import app.cadence.playback.dsp.LimiterEngine
 import app.cadence.playback.dsp.LoudnessMeter
 import app.cadence.playback.dsp.ReplayGainEngine
+import app.cadence.playback.dsp.ReverbEngine
 import app.cadence.playback.dsp.ToneEngine
 import app.cadence.state.settings.ChannelConfig
 import app.cadence.state.settings.DitherConfig
 import app.cadence.state.settings.DitherType
 import app.cadence.state.settings.EqConfig
 import app.cadence.state.settings.EqFilterType
+import app.cadence.state.settings.FilterMode as SettingsFilterMode
+import app.cadence.state.settings.PlaybackEffectsConfig
 import app.cadence.state.settings.ReplayGainConfig
 import app.cadence.state.settings.RgMode
 import app.cadence.state.settings.ToneConfig
@@ -47,6 +54,8 @@ data class DspSettings(
     val dither: DitherConfig,
     /** Every stage steps aside, so the output is the decoder's samples untouched (bit-perfect USB). */
     val bypassed: Boolean = false,
+    /** Live playback EQ and audio effects (echo, reverb), layered separately from [eq]. */
+    val playbackEffects: PlaybackEffectsConfig = PlaybackEffectsConfig(),
 )
 
 /**
@@ -70,13 +79,19 @@ internal class DspChain(
     private val rg: ReplayGainEngine?,
     private val tone: ToneEngine?,
     private val eq: EqEngine?,
+    private val filter: FilterEngine?,
+    private val echo: EchoEngine?,
+    private val reverb: ReverbEngine?,
+    private val fade: FadeEngine?,
     private val channel: ChannelEngine?,
     /** Linear gain before the stages (auto headroom); 1.0 for none. */
     val preGain: Double,
 ) {
-    val active: Boolean = rg != null || tone != null || eq != null || channel != null || preGain != 1.0
+    val active: Boolean =
+        rg != null || tone != null || eq != null || filter != null ||
+            echo != null || reverb != null || fade != null || channel != null || preGain != 1.0
 
-    fun processFrame(frame: DoubleArray, channels: Int) {
+    fun processFrame(frame: DoubleArray, channels: Int, positionMs: Double = 0.0, durationMs: Double? = null) {
         for (c in 0 until channels) {
             var y = frame[c] * preGain
             rg?.let { y = it.processSample(c, y) }
@@ -84,6 +99,10 @@ internal class DspChain(
             eq?.let { y = it.processSample(c, y) }
             frame[c] = y
         }
+        filter?.processFrame(frame, channels)
+        echo?.processFrame(frame, channels)
+        reverb?.processFrame(frame, channels)
+        fade?.processFrame(frame, channels, positionMs, durationMs)
         channel?.processFrame(frame)
     }
 
@@ -91,16 +110,22 @@ internal class DspChain(
     fun takeStateFrom(old: DspChain) {
         tone?.copyStateFrom(old.tone)
         eq?.copyStateFrom(old.eq)
+        filter?.copyStateFrom(old.filter)
+        echo?.copyStateFrom(old.echo)
+        reverb?.copyStateFrom(old.reverb)
     }
 
     fun reset() {
         tone?.reset()
         eq?.reset()
+        filter?.reset()
+        echo?.reset()
+        reverb?.reset()
         channel?.reset()
     }
 
     companion object {
-        val IDLE = DspChain(null, null, null, null, 1.0)
+        val IDLE = DspChain(null, null, null, null, null, null, null, null, 1.0)
 
         /**
          * The chain for [cfg]. [levellingDb] is the replay gain from the song's measured loudness, or
@@ -120,18 +145,46 @@ internal class DspChain(
             val eq = if (ec.enabled) {
                 EqEngine(sampleRate, channels, eqPreampDb(ec), eqBands(ec)).takeIf { it.active }
             } else null
+            val fx = cfg.playbackEffects
+            val filter = if (fx.filter.enabled) {
+                val mode = when (fx.filter.mode) {
+                    SettingsFilterMode.LowPass -> FilterMode.LowPass
+                    SettingsFilterMode.HighPass -> FilterMode.HighPass
+                    SettingsFilterMode.BandPass -> FilterMode.BandPass
+                }
+                FilterEngine(sampleRate, channels, mode, fx.filter.cutoffHz.toDouble(), fx.filter.resonanceQ.toDouble())
+            } else null
+            val echo = if (fx.echo.enabled) {
+                EchoEngine(sampleRate, channels, fx.echo.delayMs.toDouble(), fx.echo.feedback.toDouble(), fx.echo.mix.toDouble(), fx.echo.pingPong)
+                    .takeIf { it.active }
+            } else null
+            val reverb = if (fx.reverb.enabled) {
+                ReverbEngine(
+                    sampleRate,
+                    channels,
+                    fx.reverb.mix.toDouble(),
+                    fx.reverb.roomSize.toDouble(),
+                    fx.reverb.damping.toDouble(),
+                    fx.reverb.preDelayMs.toDouble(),
+                ).takeIf { it.active }
+            } else null
+            val fade = if (fx.fade.enabled) {
+                FadeEngine(sampleRate, fx.fade.fadeInSec.toDouble(), fx.fade.fadeOutSec.toDouble()).takeIf { it.active }
+            } else null
             val cc = cfg.channel
             val channel = if (cc.enabled) ChannelEngine(channels, cc.balance.toDouble(), cc.width.toDouble()).takeIf { it.active } else null
             val headroomDb = if (ec.autoHeadroom) max(0.0, peakBoostDb(tone, eq, channel?.let { cc.width.toDouble() }, sampleRate)) else 0.0
-            return DspChain(rg, tone, eq, channel, 10.0.pow(-headroomDb / 20.0))
+            return DspChain(rg, tone, eq, filter, echo, reverb, fade, channel, 10.0.pow(-headroomDb / 20.0))
         }
 
         /**
-         * The equalizer's filters: the headphone correction first (when one is loaded), then the
-         * graphic bands, so the bands adjust the corrected sound.
+         * The equalizer's filters: headphone correction first, then parametric bands, then graphic bands.
          */
         fun eqBands(ec: EqConfig): List<EqBand> =
-            (ec.headphone?.filters.orEmpty() + ec.bands).map { b ->
+            bandsToEqBands(ec.headphone?.filters.orEmpty() + ec.parametricBands.filter { it.gainDb != 0f } + ec.bands)
+
+        private fun bandsToEqBands(bands: List<app.cadence.state.settings.EqBandSetting>): List<EqBand> =
+            bands.map { b ->
                 val shape = when (b.type) {
                     EqFilterType.Peaking -> EqShape.Peaking
                     EqFilterType.LowShelf -> EqShape.LowShelf
@@ -152,14 +205,19 @@ internal class DspChain(
          * frequency response at 128 frequencies from 20 Hz to 20 kHz (or just under Nyquist). Replay
          * gain is a deliberate level change and is left to the limiter.
          */
-        fun peakBoostDb(tone: ToneEngine?, eq: EqEngine?, width: Double?, sampleRate: Int): Double {
+        fun peakBoostDb(tone: ToneEngine?, eq: EqEngine?, width: Double?, sampleRate: Int, playbackEq: EqEngine? = null): Double {
             val widening = if (width != null && width > 1.0) 20.0 * log10(width) else 0.0
-            if (tone == null && eq == null) return widening
+            if (tone == null && eq == null && playbackEq == null) return widening
             val top = min(20_000.0, sampleRate * 0.45)
             var peak = Double.NEGATIVE_INFINITY
             for (i in 0 until 128) {
                 val f = exp(ln(20.0) + (ln(top) - ln(20.0)) * i / 127)
-                peak = max(peak, (tone?.magnitudeDb(f, sampleRate) ?: 0.0) + (eq?.magnitudeDb(f, sampleRate) ?: 0.0))
+                peak = max(
+                    peak,
+                    (tone?.magnitudeDb(f, sampleRate) ?: 0.0) +
+                        (eq?.magnitudeDb(f, sampleRate) ?: 0.0) +
+                        (playbackEq?.magnitudeDb(f, sampleRate) ?: 0.0),
+                )
             }
             return peak + widening
         }
@@ -323,6 +381,10 @@ class DspAudioSink(
             if (cfg.replayGain.enabled) add("rg ${cfg.replayGain.mode}${levellingDb(cfg)?.let { " level=%+.1fdB".format(Locale.ROOT, it) } ?: " no-info"}")
             if (cfg.tone.enabled) add("tone")
             if (cfg.eq.enabled) add("eq")
+            if (cfg.playbackEffects.filter.enabled) add("filter")
+            if (cfg.playbackEffects.echo.enabled) add("echo")
+            if (cfg.playbackEffects.reverb.enabled) add("reverb")
+            if (cfg.playbackEffects.fade.enabled) add("fade")
             if (cfg.channel.enabled) add("channel")
             if (limiter?.engaged == true) add("limiter")
             if (dither != null) add("dither ${cfg.dither.type}")
@@ -356,7 +418,7 @@ class DspAudioSink(
             // The copy stands in for the buffer until it is consumed, re-offers included.
             val out = if (process && buffer.isReadOnly) copyOf(buffer) else buffer
             lastOut = out
-            if (process || meter != null) apply(out, process)
+            if (process || meter != null) apply(out, process, startPositionUs = presentationTimeUs)
             if (out.hasRemaining()) clean = false
             if (pcm) nextPresentationUs = presentationTimeUs + out.remaining() / frameBytes() * 1_000_000L / sampleRate
         }
@@ -401,7 +463,7 @@ class DspAudioSink(
 
     private fun frameBytes() = (if (encoding == C.ENCODING_PCM_FLOAT) 4 else 2) * channels
 
-    private fun apply(buffer: ByteBuffer, process: Boolean, measure: Boolean = true) {
+    private fun apply(buffer: ByteBuffer, process: Boolean, measure: Boolean = true, startPositionUs: Long = 0L) {
         val savedOrder = buffer.order()
         buffer.order(ByteOrder.LITTLE_ENDIAN)
         val float = encoding == C.ENCODING_PCM_FLOAT
@@ -410,6 +472,9 @@ class DspAudioSink(
         val f = frame
         var pos = buffer.position()
         val limit = buffer.limit()
+        var frameIdx = 0L
+        val startMs = startPositionUs.coerceAtLeast(0L) / 1000.0
+        val durationMs = track?.durationMs?.toDouble()
         while (pos + frameBytes <= limit) {
             for (c in 0 until channels) {
                 val idx = pos + c * bytesPerSample
@@ -417,16 +482,17 @@ class DspAudioSink(
             }
             if (measure) meter?.addFrame(f)
             if (process) {
+                val posMs = startMs + frameIdx * 1000.0 / sampleRate
                 val old = fading
                 if (old != null) {
                     System.arraycopy(f, 0, other, 0, channels)
-                    current.processFrame(f, channels)
-                    old.processFrame(other, channels)
+                    current.processFrame(f, channels, posMs, durationMs)
+                    old.processFrame(other, channels, posMs, durationMs)
                     val t = 1.0 - fadeLeft.toDouble() / fadeLength
                     for (c in 0 until channels) f[c] = other[c] * (1.0 - t) + f[c] * t
                     if (--fadeLeft <= 0) fading = null
                 } else {
-                    current.processFrame(f, channels)
+                    current.processFrame(f, channels, posMs, durationMs)
                 }
                 limiter?.processFrame(f)
                 for (c in 0 until channels) {
@@ -439,6 +505,7 @@ class DspAudioSink(
                     }
                 }
             }
+            frameIdx++
             pos += frameBytes
         }
         buffer.order(savedOrder) // absolute puts left position/limit untouched

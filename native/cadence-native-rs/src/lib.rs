@@ -96,6 +96,38 @@ pub unsafe extern "C" fn core_wrapper_decrypt_sample(kd: *mut c_void, sample: *m
     0
 }
 
+/// FairPlay per-sample video decrypt (`mode = 4`, whole AVCC sample). Returns decrypted length >= 0, or < 0 on failure.
+#[no_mangle]
+pub unsafe extern "C" fn core_wrapper_decrypt_video_sample(
+    kd: *mut c_void,
+    input: *const u8,
+    in_len: usize,
+    output: *mut u8,
+    _out_cap: usize,
+) -> i64 {
+    if kd.is_null() || input.is_null() || output.is_null() {
+        return -1;
+    }
+    let handle = kd as isize as jlong;
+    let ptr = match kd_handles().lock().unwrap_or_else(|e| e.into_inner()).get(&handle).copied() {
+        Some(p) if p != 0 => p as *mut c_void,
+        _ => return -1,
+    };
+    let state = *(ptr as *const *mut c_void);
+    if state.is_null() {
+        return -2;
+    }
+    let scope = crate::cxx_guard::Scope::named("decrypt_video_sample", "");
+    let rc = sys::nfc_decrypt_sample(state, 4, input as *mut c_void, output as *mut c_void, in_len);
+    if scope.threw() {
+        return -4;
+    }
+    if rc < 0 {
+        return rc;
+    }
+    if rc == 0 { in_len as i64 } else { rc }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn core_wrapper_decrypt_m4p_sample(
     ctx: *mut c_void,
@@ -230,6 +262,24 @@ pub extern "system" fn Java_app_cadence_backend_engine_media_NativeWrapper_kd(
     let adam = to_string(&mut env, &adam_id);
     let uri = to_string(&mut env, &key_uri);
     let ptr = engine::kd(&adam, &uri) as usize;
+    if ptr == 0 {
+        return 0;
+    }
+    let handle = next_handle();
+    kd_handles().lock().unwrap_or_else(|e| e.into_inner()).insert(handle, ptr);
+    handle
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_cadence_backend_engine_media_NativeWrapper_kdVideo(
+    mut env: JNIEnv,
+    _class: JClass,
+    adam_id: JString,
+    key_uri: JString,
+) -> jlong {
+    let adam = to_string(&mut env, &adam_id);
+    let uri = to_string(&mut env, &key_uri);
+    let ptr = engine::kd_video(&adam, &uri) as usize;
     if ptr == 0 {
         return 0;
     }

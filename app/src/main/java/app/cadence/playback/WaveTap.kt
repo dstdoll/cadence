@@ -33,10 +33,28 @@ class WaveHub {
     /** Increments when [waveLevels] changes (new slices measured, or another track). */
     val waveVersion: StateFlow<Int> = _waveVersion
 
-    @Volatile private var wave = LiveWave()
+    @Volatile private var wave: Wave = LiveWaveSource()
     private var waveKey: Any? = null
     /** Heights 0..255 for the track that is playing; 0 = not measured yet. */
     val waveLevels: IntArray get() = wave.levels
+
+    private val measured = LinkedHashMap<String, IntArray>()
+
+    /**
+     * Publishes a pre-measured whole-track waveform for [key] (typically a cached audio file),
+     * immediately replacing the live waveform if [key] is currently playing.
+     */
+    fun publishFileWave(key: String?, levels: IntArray) {
+        if (key == null || levels.size != LiveWave.SEGMENTS) return
+        synchronized(lock) {
+            measured[key] = levels
+            while (measured.size > MEASURED_TRACKS) measured.remove(measured.keys.first())
+            if (key == waveKey) {
+                wave = MeasuredWave(levels)
+                _waveVersion.value++
+            }
+        }
+    }
 
     private val lock = Any()
     private var power = 0.0
@@ -58,18 +76,53 @@ class WaveHub {
      * last call to the part of [key]'s timeline that was playing.
      */
     fun tick(nowUs: Long, key: Any?, positionUs: Long, lengthUs: Long, speed: Float, playing: Boolean) {
-        if (key != waveKey) {
-            waveKey = key
-            wave = LiveWave()
-            synchronized(lock) { power = 0.0; blocks = 0.0 }
-            _waveVersion.value++
+        var changedTrack = false
+        synchronized(lock) {
+            if (key != waveKey) {
+                waveKey = key
+                val preMeasured = (key as? String)?.let { measured[it] }
+                wave = if (preMeasured != null) MeasuredWave(preMeasured) else LiveWaveSource()
+                power = 0.0
+                blocks = 0.0
+                changedTrack = true
+            }
         }
-        if (!playing || key == null) { wave.cut(); return }
+        if (changedTrack) _waveVersion.value++
+        if (!playing || key == null) {
+            synchronized(lock) { wave.cut() }
+            return
+        }
         synchronized(lock) {
             if (wave.sample(nowUs, positionUs, lengthUs, speed.toDouble(), power, blocks)) { power = 0.0; blocks = 0.0 }
         }
         if (wave.paint(nowUs, lengthUs)) _waveVersion.value++
     }
+
+    private companion object {
+        const val MEASURED_TRACKS = 8
+    }
+}
+
+internal interface Wave {
+    val levels: IntArray
+    fun sample(nowUs: Long, posUs: Long, lengthUs: Long, rate: Double, energy: Double, blocks: Double): Boolean
+    fun paint(nowUs: Long, lengthUs: Long): Boolean
+    fun cut()
+}
+
+private class LiveWaveSource : Wave {
+    private val live = LiveWave()
+    override val levels: IntArray get() = live.levels
+    override fun sample(nowUs: Long, posUs: Long, lengthUs: Long, rate: Double, energy: Double, blocks: Double): Boolean =
+        live.sample(nowUs, posUs, lengthUs, rate, energy, blocks)
+    override fun paint(nowUs: Long, lengthUs: Long): Boolean = live.paint(nowUs, lengthUs)
+    override fun cut() = live.cut()
+}
+
+private class MeasuredWave(override val levels: IntArray) : Wave {
+    override fun sample(nowUs: Long, posUs: Long, lengthUs: Long, rate: Double, energy: Double, blocks: Double): Boolean = true
+    override fun paint(nowUs: Long, lengthUs: Long): Boolean = false
+    override fun cut() {}
 }
 
 /**

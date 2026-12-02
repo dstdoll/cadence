@@ -30,16 +30,18 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,8 +50,11 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MoreVert
@@ -77,6 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -97,35 +103,82 @@ import app.cadence.feature.lyrics.LyricsView
 import app.cadence.feature.queue.QueueView
 import kotlinx.coroutines.delay
 
-enum class PlayerMode { Artwork, Lyrics, Queue }
+enum class PlayerMode { Artwork, Lyrics, Queue, Equ }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-fun NowPlaying(onCollapse: () -> Unit, modifier: Modifier = Modifier) {
+fun NowPlaying(
+    onCollapse: () -> Unit,
+    modifier: Modifier = Modifier,
+    showLiveVideoSurface: Boolean = false,
+) {
     val c = LocalContainer.current
     val state by c.player.state.collectAsStateWithLifecycle()
+    val videoState by c.videoPlayer.state.collectAsStateWithLifecycle()
+    val videoExo by c.videoPlayer.playerFlow.collectAsStateWithLifecycle()
     val settings by c.settings.state.collectAsStateWithLifecycle()
-    val info = state.current ?: return
+    val activeVideo = videoState.activeVideo
+    val info = state.current
+    if (activeVideo == null && info == null) return
+
     var mode by rememberSaveable { mutableStateOf(PlayerMode.Artwork) }
     val clock = rememberPlaybackClock(state.isPlaying, c.player::position)
-    val lyrics by produceState<Lyrics>(Lyrics.None, info.id) { value = c.repository.lyrics(info) }
+    val videoClock = rememberPlaybackClock(videoState.isPlaying, c.videoPlayer::position)
+    val trackLyrics by produceState<Lyrics>(Lyrics.None, info?.id) {
+        value = if (info != null) c.repository.lyrics(info) else Lyrics.None
+    }
+    val lyrics = if (activeVideo != null) videoState.syncedLyrics else trackLyrics
+
+    // Feed ambient colors from the video's cover palette so even secure L1 surfaces glow richly.
+    val videoPalette = app.cadence.core.design.rememberCoverPalette(activeVideo?.artworkUrl)
+    LaunchedEffect(videoPalette) {
+        if (videoPalette != null && videoPalette != app.cadence.core.design.CoverPalette.NEUTRAL) {
+            c.videoPlayer.updateAmbient(
+                0xFF000000.toInt() or videoPalette.accent,
+                0xFF000000.toInt() or videoPalette.palette.getOrElse(1) { videoPalette.accent },
+            )
+        }
+    }
 
     // Swallow taps so nothing underneath reacts. Vertical drags anywhere on the sheet move it (see AppShell).
     Box(modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
         PlayerBackground()
-        BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        if (activeVideo != null) {
+            val ambientOn = settings.videoAmbientMode && !settings.reduceMotion && app.cadence.core.theme.isDark(settings)
+            app.cadence.feature.video.LiveVideoAmbientEffect(
+                enabled = ambientOn && showLiveVideoSurface,
+                isPlaying = videoState.isPlaying,
+                onSample = { top, bot -> c.videoPlayer.updateAmbient(top, bot) },
+            )
+            app.cadence.feature.video.VideoAmbientGlow(
+                topColor = Color(videoState.ambientTopArgb),
+                bottomColor = Color(videoState.ambientBottomArgb),
+                enabled = ambientOn,
+            )
+        }
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             val wide = maxWidth >= 720.dp && maxWidth > maxHeight
             Column(Modifier.fillMaxSize()) {
-                TopBar(info, state.contextTitle, onCollapse)
+                if (activeVideo != null) {
+                    VideoTopBar(activeVideo, onCollapse)
+                } else {
+                    TopBar(info!!, state.contextTitle, onCollapse)
+                }
                 if (wide) {
-                    // Two panes: artwork on the left, sized by the available HEIGHT, and
-                    // title + controls on the right. Lyrics or queue only when the mode asks for
-                    // them: previously the right pane always showed lyrics even in Artwork mode.
                     Row(Modifier.weight(1f)) {
-                        // No width cap: in landscape the artwork is bounded by the pane HEIGHT,
-                        // so it fills its half instead of floating small in the middle.
                         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                            BigArtwork(info, state.isPlaying)
+                            if (activeVideo != null) {
+                                NowPlayingVideoStage(
+                                    video = activeVideo,
+                                    player = videoExo,
+                                    aspectRatio = videoState.aspectRatio,
+                                    showLiveVideo = showLiveVideoSurface,
+                                    requiresSecureSurface = videoState.requiresSecureSurface,
+                                    isPlaying = videoState.isPlaying,
+                                )
+                            } else {
+                                BigArtwork(info!!, state.isPlaying)
+                            }
                         }
                         Column(
                             Modifier.weight(1f).fillMaxHeight(),
@@ -134,17 +187,27 @@ fun NowPlaying(onCollapse: () -> Unit, modifier: Modifier = Modifier) {
                             when (mode) {
                                 PlayerMode.Queue -> QueueView(Modifier.weight(1f))
                                 PlayerMode.Lyrics -> LyricsView(
-                                    lyrics, c.player::position, state.isPlaying, { c.player.seekTo(it) }, settings,
+                                    lyrics,
+                                    if (activeVideo != null) { { (c.videoPlayer.position() - videoState.lyricsOffsetMs).coerceAtLeast(0L) } } else c.player::position,
+                                    if (activeVideo != null) videoState.isPlaying else state.isPlaying,
+                                    { if (activeVideo != null) c.videoPlayer.seekTo(it) else c.player.seekTo(it) },
+                                    settings,
                                     Modifier.weight(1f),
+                                )
+                                PlayerMode.Equ -> PlaybackEquView(
+                                    coverUrl = activeVideo?.artworkUrl ?: info?.album?.cover,
+                                    modifier = Modifier.weight(1f),
                                 )
                                 PlayerMode.Artwork -> Unit
                             }
-                            // Title and controls scroll: together they need about 436.dp, and a
-                            // phone held sideways leaves the pane far shorter than that, which used
-                            // to squeeze them until the volume slider and the toolbar were clipped.
                             Column(Modifier.verticalScroll(rememberScrollState())) {
-                                TitleRow(info)
-                                Controls(mode = mode, onMode = { mode = it }, clock = clock, showVolume = mode == PlayerMode.Artwork)
+                                if (activeVideo != null) {
+                                    VideoTitleRow(activeVideo)
+                                    VideoControls(mode = mode, onMode = { mode = it }, clock = videoClock, showVolume = mode == PlayerMode.Artwork)
+                                } else {
+                                    TitleRow(info!!)
+                                    Controls(mode = mode, onMode = { mode = it }, clock = clock, showVolume = mode == PlayerMode.Artwork)
+                                }
                             }
                         }
                     }
@@ -155,25 +218,314 @@ fun NowPlaying(onCollapse: () -> Unit, modifier: Modifier = Modifier) {
                             when (m) {
                                 PlayerMode.Artwork -> Column(Modifier.fillMaxSize()) {
                                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        BigArtwork(info, state.isPlaying, art)
+                                        if (activeVideo != null) {
+                                            NowPlayingVideoStage(
+                                                video = activeVideo,
+                                                player = videoExo,
+                                                aspectRatio = videoState.aspectRatio,
+                                                showLiveVideo = showLiveVideoSurface,
+                                                requiresSecureSurface = videoState.requiresSecureSurface,
+                                                isPlaying = videoState.isPlaying,
+                                                modifier = art,
+                                            )
+                                        } else {
+                                            BigArtwork(info!!, state.isPlaying, art)
+                                        }
                                     }
-                                    TitleRow(info)
+                                    if (activeVideo != null) VideoTitleRow(activeVideo) else TitleRow(info!!)
                                 }
                                 PlayerMode.Lyrics -> Column(Modifier.fillMaxSize()) {
-                                    CompactHeader(info, art)
+                                    if (activeVideo != null) VideoCompactHeader(activeVideo, art) else CompactHeader(info!!, art)
                                     LyricsView(
-                                        lyrics, c.player::position, state.isPlaying, { c.player.seekTo(it) }, settings,
+                                        lyrics,
+                                        if (activeVideo != null) { { (c.videoPlayer.position() - videoState.lyricsOffsetMs).coerceAtLeast(0L) } } else c.player::position,
+                                        if (activeVideo != null) videoState.isPlaying else state.isPlaying,
+                                        { if (activeVideo != null) c.videoPlayer.seekTo(it) else c.player.seekTo(it) },
+                                        settings,
                                         Modifier.weight(1f),
                                     )
                                 }
                                 PlayerMode.Queue -> Column(Modifier.fillMaxSize()) {
-                                    CompactHeader(info, art)
+                                    if (activeVideo != null) VideoCompactHeader(activeVideo, art) else CompactHeader(info!!, art)
                                     QueueView(Modifier.weight(1f))
+                                }
+                                PlayerMode.Equ -> Column(Modifier.fillMaxSize()) {
+                                    if (activeVideo != null) VideoCompactHeader(activeVideo, art) else CompactHeader(info!!, art)
+                                    PlaybackEquView(
+                                        coverUrl = activeVideo?.artworkUrl ?: info?.album?.cover,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                 }
                             }
                         }
                     }
-                    Controls(mode = mode, onMode = { mode = it }, clock = clock, showVolume = mode == PlayerMode.Artwork)
+                    if (activeVideo != null) {
+                        VideoControls(mode = mode, onMode = { mode = it }, clock = videoClock, showVolume = mode == PlayerMode.Artwork)
+                    } else {
+                        Controls(mode = mode, onMode = { mode = it }, clock = clock, showVolume = mode == PlayerMode.Artwork)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoTopBar(video: app.cadence.backend.model.MusicVideo, onCollapse: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier.padding(top = 8.dp).size(36.dp, 4.dp).clip(CircleShape)
+                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)).align(Alignment.CenterHorizontally),
+        )
+        val text = rememberPlayerTextColors()
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onCollapse) { Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.cd_collapse), Modifier.size(32.dp), tint = text.title) }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(stringResource(R.string.video_music_videos), style = MaterialTheme.typography.labelSmall, color = text.artist)
+                Text(video.title, style = MaterialTheme.typography.labelLarge, color = text.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = { menuOpen = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.cd_more_options), tint = text.title) }
+        }
+    }
+    if (menuOpen) {
+        app.cadence.feature.video.VideoActionsSheet(video = video, onDismiss = { menuOpen = false }, beforeNavigate = onCollapse)
+    }
+}
+
+@Composable
+private fun NowPlayingVideoStage(
+    video: app.cadence.backend.model.MusicVideo,
+    player: androidx.media3.exoplayer.ExoPlayer?,
+    aspectRatio: Float,
+    showLiveVideo: Boolean,
+    requiresSecureSurface: Boolean,
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scale by animateFloatAsState(if (isPlaying) 1f else 0.94f, spring(0.68f, Spring.StiffnessLow), label = "vidScale")
+    val ratio = aspectRatio.coerceIn(0.45f, 2.5f)
+    val bg = MaterialTheme.colorScheme.surfaceContainerLowest
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .aspectRatio(ratio)
+            .shadow(if (isPlaying) 24.dp else 8.dp, RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp))
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (showLiveVideo && player != null) {
+            androidx.media3.ui.compose.PlayerSurface(
+                player = player,
+                surfaceType = if (requiresSecureSurface) androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW else androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Artwork(
+                key = video.id,
+                colors = listOf("#1C1C22", "#2C2C34"),
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(24.dp),
+                coverUrl = video.artworkUrl,
+            )
+        }
+        // Smooth faded gradient transition blending top and bottom edges into NowPlaying's background.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to bg.copy(alpha = 0.28f),
+                        0.16f to Color.Transparent,
+                        0.82f to Color.Transparent,
+                        1f to bg.copy(alpha = 0.42f),
+                    ),
+                ),
+        )
+        IconButton(
+            onClick = {
+                context.startActivity(
+                    Intent(context, app.cadence.VideoActivity::class.java).apply {
+                        putExtra(app.cadence.VideoActivity.EXTRA_VIDEO_ID, video.id)
+                    },
+                )
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(10.dp)
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.52f)),
+        ) {
+            Icon(Icons.Rounded.Fullscreen, stringResource(R.string.video_action_fullscreen), tint = Color.White, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun VideoTitleRow(video: app.cadence.backend.model.MusicVideo) {
+    val text = rememberPlayerTextColors()
+    Row(
+        Modifier.fillMaxWidth().padding(start = PlayerGutter, end = PlayerGutter, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(video.title, style = MaterialTheme.typography.headlineSmall, color = text.title, maxLines = 1, modifier = Modifier.basicMarquee())
+            Text(video.artist, style = MaterialTheme.typography.titleMedium, color = text.artist, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun VideoCompactHeader(video: app.cadence.backend.model.MusicVideo, artModifier: Modifier) {
+    val text = rememberPlayerTextColors()
+    Row(
+        Modifier.fillMaxWidth().padding(start = PlayerGutter, end = PlayerGutter, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(artModifier.size(width = 76.dp, height = 48.dp)) {
+            Artwork(video.id, listOf("#1C1C22", "#2C2C34"), Modifier.fillMaxSize(), RoundedCornerShape(10.dp), coverUrl = video.artworkUrl)
+        }
+        Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+            Text(video.title, style = MaterialTheme.typography.titleMedium, color = text.title, maxLines = 1, modifier = Modifier.basicMarquee())
+            Text(video.artist, style = MaterialTheme.typography.bodyMedium, color = text.artist, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun VideoControls(
+    mode: PlayerMode,
+    onMode: (PlayerMode) -> Unit,
+    clock: androidx.compose.runtime.State<Long>,
+    showVolume: Boolean,
+) {
+    val c = LocalContainer.current
+    val vp = c.videoPlayer
+    val vState by vp.state.collectAsStateWithLifecycle()
+    val settings by c.settings.state.collectAsStateWithLifecycle()
+    val video = vState.activeVideo ?: return
+    val fakeAudioState = remember(vState.isPlaying, vState.durationMs) {
+        app.cadence.playback.PlayerState(isPlaying = vState.isPlaying, durationMs = vState.durationMs)
+    }
+    var qualitySheetOpen by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        SeekBar(
+            clock = clock,
+            durationMs = vState.durationMs,
+            isPlaying = vState.isPlaying,
+            onSeek = { vp.seekTo(it) },
+            waveStyle = settings.waveStyle,
+            neonAccent = Color(vState.ambientTopArgb),
+        ) {
+            if (settings.showQuality) {
+                val videoPart = vState.resolutionLabel.ifBlank { "HD" }
+                val audioShort = vState.audioFormatLabel.substringBefore(" ·").ifBlank { "" }
+                val pillLabel = if (audioShort.isNotBlank()) "$videoPart · $audioShort" else videoPart
+                val pillColor = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(CircleShape)
+                        .background(pillColor.copy(alpha = 0.12f))
+                        .clickable(onClickLabel = stringResource(R.string.quality_details)) { qualitySheetOpen = true }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.HighQuality,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = pillColor,
+                    )
+                    Text(
+                        text = pillLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = pillColor,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        TransportControls(
+            state = fakeAudioState,
+            onToggle = vp::togglePlay,
+            onPrev = { vp.skipBy(-10_000L) },
+            onNext = { vp.skipBy(10_000L) },
+            onShuffle = {},
+            onRepeat = {},
+        )
+        AnimatedVisibility(showVolume) { VolumeSlider(Modifier.padding(top = 8.dp)) }
+        Spacer(Modifier.height(12.dp))
+        PlayerToolbar(mode, onMode)
+    }
+    if (qualitySheetOpen) {
+        VideoQualitySheet(
+            availableHeights = vState.availableHeights,
+            resolutionLabel = vState.resolutionLabel,
+            audioFormatLabel = vState.audioFormatLabel,
+            selectedQuality = settings.videoQuality,
+            onSelectQuality = { q ->
+                vp.setQuality(q)
+                qualitySheetOpen = false
+            },
+            onDismiss = { qualitySheetOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun VideoQualitySheet(
+    availableHeights: List<Int>,
+    resolutionLabel: String,
+    audioFormatLabel: String,
+    selectedQuality: String,
+    onSelectQuality: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val dynamicOptions = remember(availableHeights) {
+        app.cadence.feature.video.VideoPlayerHelpers.availableQualityOptions(availableHeights)
+    }
+    androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(stringResource(R.string.set_video_quality), style = MaterialTheme.typography.titleLarge)
+            val streamSummary = listOfNotNull(
+                resolutionLabel.takeIf { it.isNotBlank() },
+                audioFormatLabel.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            if (streamSummary.isNotBlank()) {
+                Text(
+                    text = streamSummary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                dynamicOptions.forEach { q ->
+                    val on = q == selectedQuality
+                    val label = when (q) {
+                        "max" -> "4K (${stringResource(R.string.set_video_max)})"
+                        "1080" -> "1080p"
+                        "720" -> "720p"
+                        else -> stringResource(R.string.set_video_auto)
+                    }
+                    androidx.compose.material3.FilterChip(
+                        selected = on,
+                        onClick = { onSelectQuality(q) },
+                        label = { Text(label) },
+                    )
                 }
             }
         }
@@ -329,10 +681,25 @@ private fun Controls(mode: PlayerMode, onMode: (PlayerMode) -> Unit, clock: andr
 @Composable
 private fun PlayerToolbar(mode: PlayerMode, onMode: (PlayerMode) -> Unit) {
     val context = LocalContext.current
-    val p = LocalContainer.current.player
+    val c = LocalContainer.current
+    val p = c.player
     val state by p.state.collectAsStateWithLifecycle()
+    val settings by c.settings.state.collectAsStateWithLifecycle()
     var sleepMenu by remember { mutableStateOf(false) }
-    HorizontalFloatingToolbar(expanded = true) {
+    val swipeModifier = Modifier.pointerInput(mode) {
+        var totalDy = 0f
+        detectVerticalDragGestures(
+            onDragStart = { totalDy = 0f },
+            onVerticalDrag = { _, dragAmount ->
+                totalDy += dragAmount
+                if (totalDy < -48f && mode != PlayerMode.Equ) {
+                    onMode(PlayerMode.Equ)
+                    totalDy = 0f
+                }
+            },
+        )
+    }
+    HorizontalFloatingToolbar(expanded = true, modifier = swipeModifier) {
         IconToggleButton(mode == PlayerMode.Lyrics, { onMode(if (it) PlayerMode.Lyrics else PlayerMode.Artwork) }) {
             Icon(Icons.Rounded.Lyrics, stringResource(R.string.player_lyrics))
         }
@@ -345,6 +712,12 @@ private fun PlayerToolbar(mode: PlayerMode, onMode: (PlayerMode) -> Unit) {
                 Icon(if (state.sleepAtMs != null) Icons.Rounded.Bedtime else Icons.Outlined.Bedtime, stringResource(R.string.player_sleep_timer))
             }
             SleepMenu(sleepMenu, state.sleepAtMs, { sleepMenu = false }) { p.sleepIn(it) }
+        }
+        IconToggleButton(
+            checked = mode == PlayerMode.Equ || settings.dspEq.enabled || settings.playbackEffects.isActive,
+            onCheckedChange = { onMode(if (mode == PlayerMode.Equ) PlayerMode.Artwork else PlayerMode.Equ) },
+        ) {
+            Icon(Icons.Rounded.Equalizer, stringResource(R.string.player_playback_equ))
         }
         IconToggleButton(mode == PlayerMode.Queue, { onMode(if (it) PlayerMode.Queue else PlayerMode.Artwork) }) {
             Icon(Icons.AutoMirrored.Rounded.QueueMusic, stringResource(R.string.player_queue))

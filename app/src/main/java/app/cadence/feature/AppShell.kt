@@ -19,11 +19,30 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import app.cadence.core.theme.CadenceGlassSurface
+import app.cadence.core.theme.LocalGlassBackdrop
+import app.cadence.core.theme.recordGlassBackdrop
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
@@ -128,6 +147,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object BalanceRoute
 @Serializable data object DitherRoute
 @Serializable data object ProfileRoute
+@Serializable data class SeeAllVideosRoute(val kind: String, val arg: String, val title: String)
 
 private data class Tab(val route: Any, @StringRes val label: Int, val icon: ImageVector, val selectedIcon: ImageVector)
 
@@ -145,7 +165,9 @@ fun AppShell(openPlayerRequest: Int, linkText: String? = null, linkRequest: Int 
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val playerState by c.player.state.collectAsStateWithLifecycle()
-    val hasTrack = playerState.current != null
+    val videoState by c.videoPlayer.state.collectAsStateWithLifecycle()
+    val fullscreenVideo by c.videoPlayer.fullscreenActive.collectAsStateWithLifecycle()
+    val hasMedia = playerState.current != null || videoState.activeVideo != null
     val downloadJobs by DownloadEngine.jobs.collectAsStateWithLifecycle()
     val downloadsOpen by c.downloadsOpen.collectAsStateWithLifecycle()
     val enqueueEvents by DownloadEngine.enqueueEvents.collectAsStateWithLifecycle()
@@ -176,6 +198,7 @@ fun AppShell(openPlayerRequest: Int, linkText: String? = null, linkRequest: Int 
             override fun balance() { lower(); nav.navigate(BalanceRoute) }
             override fun dither() { lower(); nav.navigate(DitherRoute) }
             override fun profile() { lower(); nav.navigate(ProfileRoute) }
+            override fun videos(kind: String, arg: String, title: String) { lower(); nav.navigate(SeeAllVideosRoute(kind, arg, title)) }
             override fun back() { nav.popBackStack() }
         }
     }
@@ -198,8 +221,8 @@ fun AppShell(openPlayerRequest: Int, linkText: String? = null, linkRequest: Int 
             is app.cadence.backend.links.LinkTarget.Unsupported -> android.widget.Toast.makeText(linkCtx, R.string.link_unsupported, android.widget.Toast.LENGTH_LONG).show()
         }
     }
-    LaunchedEffect(openPlayerRequest) { if (openPlayerRequest > 0 && hasTrack) settle(1f) }
-    LaunchedEffect(hasTrack) { if (!hasTrack) expand.snapTo(0f) }
+    LaunchedEffect(openPlayerRequest) { if (openPlayerRequest > 0 && hasMedia) settle(1f) }
+    LaunchedEffect(hasMedia) { if (!hasMedia) expand.snapTo(0f) }
     // Any enqueue (single, album, playlist, re-download) opens the window. Progress
     // ticks do not, so a dismissal stays dismissed until something new is queued.
     LaunchedEffect(enqueueEvents) {
@@ -280,78 +303,124 @@ fun AppShell(openPlayerRequest: Int, linkText: String? = null, linkRequest: Int 
             }
 
             val adaptiveType = NavigationSuiteScaffoldDefaults.navigationSuiteType(currentWindowAdaptiveInfoV2())
+            val useFloatingBottomBar = adaptiveType == NavigationSuiteType.NavigationBar ||
+                adaptiveType == NavigationSuiteType.ShortNavigationBarCompact ||
+                adaptiveType == NavigationSuiteType.ShortNavigationBarMedium
+            val backdrop = rememberGraphicsLayer()
+            val navTabClick: (Tab) -> Unit = { tab ->
+                settle(0f)
+                c.downloadsOpen.value = false
+                // Pressing the tab you are already "under" (e.g. Home while
+                // Settings is open) must behave like back: pop the stacked
+                // destination first. navigate(Home) alone is a no-op there.
+                nav.popBackStack(tab.route, inclusive = false)
+                nav.navigate(tab.route) {
+                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            }
             NavigationSuiteScaffold(
-                layoutType = if (chrome.immersive) NavigationSuiteType.None else adaptiveType,
+                layoutType = if (chrome.immersive || useFloatingBottomBar) NavigationSuiteType.None else adaptiveType,
                 navigationSuiteItems = {
                     tabs.forEach { tab ->
                         val selected = entry?.destination?.hierarchy?.any { it.hasRoute(tab.route::class) } == true
                         item(
                             selected = selected,
-                            onClick = {
-                                settle(0f)
-                                c.downloadsOpen.value = false
-                                // Pressing the tab you are already "under" (e.g. Home while
-                                // Settings is open) must behave like back: pop the stacked
-                                // destination first. navigate(Home) alone is a no-op there.
-                                nav.popBackStack(tab.route, inclusive = false)
-                                nav.navigate(tab.route) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
+                            onClick = { navTabClick(tab) },
                             icon = { Icon(if (selected) tab.selectedIcon else tab.icon, null) },
                             label = { Text(stringResource(tab.label)) },
                         )
                     }
                 },
             ) {
-                Box(Modifier.fillMaxSize()) {
-                    CompositionLocalProvider(LocalBottomInset provides if (hasTrack) 88.dp else 16.dp) {
-                        NavHost(
-                            nav, startDestination = HomeRoute,
-                            enterTransition = { slideInHorizontally { it / 6 } + fadeIn() },
-                            exitTransition = { fadeOut() + scaleOut(targetScale = 0.96f) },
-                            popEnterTransition = { fadeIn() + scaleIn(initialScale = 0.96f) },
-                            popExitTransition = { slideOutHorizontally { it / 6 } + fadeOut() },
-                        ) {
-                            composable<HomeRoute> { HomeScreen() }
-                            composable<BrowseRoute> { BrowseScreen() }
-                            composable<RadioRoute> { RadioScreen() }
-                            composable<LibraryRoute> { LibraryScreen() }
-                            composable<SearchRoute> { SearchScreen() }
-                            composable<SettingsRoute> { SettingsScreen() }
-                            composable<AlbumRoute> { it.toRoute<AlbumRoute>().let { r -> AlbumScreen(r.id, r.songId) } }
-                            composable<ArtistRoute> { ArtistScreen(it.toRoute<ArtistRoute>().id) }
-                            composable<PlaylistRoute> { PlaylistScreen(it.toRoute<PlaylistRoute>().id) }
-                            composable<LibrarySectionRoute> { LibrarySectionScreen(it.toRoute<LibrarySectionRoute>().kind) }
-                            composable<CreditsRoute> { CreditsScreen(it.toRoute<CreditsRoute>().trackId) }
-                            composable<GenreRoute> { GenreScreen(it.toRoute<GenreRoute>().name) }
-                            composable<EditLibraryRoute> { EditLibraryScreen() }
-                            composable<EqualizerRoute> { EqualizerScreen() }
-                            composable<ToneRoute> { ToneControlsScreen() }
-                            composable<ReplayGainRoute> { ReplayGainScreen() }
-                            composable<BalanceRoute> { BalanceScreen() }
-                            composable<DitherRoute> { DitherScreen() }
-                            composable<ProfileRoute> { ProfileScreen() }
+                CompositionLocalProvider(LocalGlassBackdrop provides backdrop) {
+                    Box(Modifier.fillMaxSize()) {
+                        val bottomInset = when {
+                            useFloatingBottomBar && hasMedia -> 172.dp
+                            useFloatingBottomBar -> 104.dp
+                            hasMedia -> 88.dp
+                            else -> 16.dp
                         }
-                    }
-                    if (hasTrack && !chrome.immersive) {
-                        MiniPlayer(
-                            onExpand = { settle(1f) },
-                            dragModifier = sheetDrag,
-                            modifier = Modifier.align(Alignment.BottomCenter).graphicsLayer { alpha = 1f - (expand.value * 3f).coerceAtMost(1f) },
+                        Box(Modifier.fillMaxSize().recordGlassBackdrop(backdrop)) {
+                            CompositionLocalProvider(LocalBottomInset provides bottomInset) {
+                                NavHost(
+                                    nav, startDestination = HomeRoute,
+                                    enterTransition = { slideInHorizontally { it / 6 } + fadeIn() },
+                                    exitTransition = { fadeOut() + scaleOut(targetScale = 0.96f) },
+                                    popEnterTransition = { fadeIn() + scaleIn(initialScale = 0.96f) },
+                                    popExitTransition = { slideOutHorizontally { it / 6 } + fadeOut() },
+                                ) {
+                                    composable<HomeRoute> { HomeScreen() }
+                                    composable<BrowseRoute> { BrowseScreen() }
+                                    composable<RadioRoute> { RadioScreen() }
+                                    composable<LibraryRoute> { LibraryScreen() }
+                                    composable<SearchRoute> { SearchScreen() }
+                                    composable<SettingsRoute> { SettingsScreen() }
+                                    composable<AlbumRoute> { it.toRoute<AlbumRoute>().let { r -> AlbumScreen(r.id, r.songId) } }
+                                    composable<ArtistRoute> { ArtistScreen(it.toRoute<ArtistRoute>().id) }
+                                    composable<PlaylistRoute> { PlaylistScreen(it.toRoute<PlaylistRoute>().id) }
+                                    composable<LibrarySectionRoute> { LibrarySectionScreen(it.toRoute<LibrarySectionRoute>().kind) }
+                                    composable<CreditsRoute> { CreditsScreen(it.toRoute<CreditsRoute>().trackId) }
+                                    composable<GenreRoute> { GenreScreen(it.toRoute<GenreRoute>().name) }
+                                    composable<EditLibraryRoute> { EditLibraryScreen() }
+                                    composable<EqualizerRoute> { EqualizerScreen() }
+                                    composable<ToneRoute> { ToneControlsScreen() }
+                                    composable<ReplayGainRoute> { ReplayGainScreen() }
+                                    composable<BalanceRoute> { BalanceScreen() }
+                                    composable<DitherRoute> { DitherScreen() }
+                                    composable<ProfileRoute> { ProfileScreen() }
+                                    composable<SeeAllVideosRoute> {
+                                        val r = it.toRoute<SeeAllVideosRoute>()
+                                        app.cadence.feature.video.SeeAllVideosScreen(r.kind, r.arg, r.title)
+                                    }
+                                }
+                            }
+                        }
+                        val surfaceOwner = app.cadence.playback.resolveVideoSurfaceOwner(
+                            fullscreenActive = fullscreenVideo,
+                            nowPlayingExpanded = expand.value > 0.05f,
+                            hasActiveVideo = videoState.activeVideo != null,
                         )
+                        if (hasMedia && !chrome.immersive) {
+                            MiniPlayer(
+                                onExpand = { settle(1f) },
+                                dragModifier = sheetDrag,
+                                showLiveVideoSurface = surfaceOwner == app.cadence.playback.VideoSurfaceOwner.MiniPlayer,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(bottom = if (useFloatingBottomBar) 80.dp else 8.dp)
+                                    .graphicsLayer { alpha = 1f - (expand.value * 3f).coerceAtMost(1f) },
+                            )
+                        }
+                        if (useFloatingBottomBar && !chrome.immersive) {
+                            GlassNavBar(
+                                currentEntry = entry,
+                                onSelect = navTabClick,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    .graphicsLayer { alpha = 1f - (expand.value * 3f).coerceAtMost(1f) },
+                            )
+                        }
                     }
                 }
             }
 
             // Only the visibility flip recomposes; the per-frame sheet position is read in the layer lambda below.
             val sheetVisible by remember { derivedStateOf { expand.value > 0.001f } }
-            if (hasTrack && sheetVisible) {
+            if (hasMedia && sheetVisible) {
+                val surfaceOwner = app.cadence.playback.resolveVideoSurfaceOwner(
+                    fullscreenActive = fullscreenVideo,
+                    nowPlayingExpanded = expand.value > 0.05f,
+                    hasActiveVideo = videoState.activeVideo != null,
+                )
                 val cornerPx = with(LocalDensity.current) { 32.dp.toPx() }
                 NowPlaying(
                     onCollapse = { settle(0f) },
+                    showLiveVideoSurface = surfaceOwner == app.cadence.playback.VideoSurfaceOwner.NowPlaying,
                     modifier = Modifier
                         .then(sheetDrag)
                         .nestedScroll(sheetScroll)
@@ -371,6 +440,72 @@ fun AppShell(openPlayerRequest: Int, linkText: String? = null, linkRequest: Int 
                 DownloadsWindow(downloadJobs) { c.downloadsOpen.value = false }
             }
             app.cadence.feature.download.DownloadRequestHost()
+        }
+    }
+}
+
+/** Floating Apple Music-style frosted glass bottom navigation pill. */
+@Composable
+private fun GlassNavBar(
+    currentEntry: androidx.navigation.NavBackStackEntry?,
+    onSelect: (Tab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    CadenceGlassSurface(
+        shape = RoundedCornerShape(32.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .height(64.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabs.forEach { tab ->
+                val selected = currentEntry?.destination?.hierarchy?.any { it.hasRoute(tab.route::class) } == true
+                val tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.74f)
+                val interaction = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(28.dp))
+                        .then(
+                            if (selected) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                            else Modifier,
+                        )
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = { onSelect(tab) },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (selected) tab.selectedIcon else tab.icon,
+                            contentDescription = stringResource(tab.label),
+                            tint = tint,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Text(
+                            text = stringResource(tab.label),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
         }
     }
 }

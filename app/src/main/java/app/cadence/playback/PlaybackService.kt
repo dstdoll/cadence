@@ -46,6 +46,7 @@ import kotlin.math.sin
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var coverLoader: CoverBitmapLoader? = null
+    private var fileWave: FileWaveMeasure? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @OptIn(UnstableApi::class)
@@ -91,9 +92,10 @@ class PlaybackService : MediaSessionService() {
                     .let { WaveAudioSink(it, waveTap) }
                     // Outermost: the custom EQ edits the PCM before the wave tap and the output see it.
                     // A disabled/flat config makes this a pure pass-through.
-                    .let { sink -> DspAudioSink(sink, loudness = FileLoudnessStore(java.io.File(filesDir, "dsp/loudness.json"))) { container.settings.state.value.let { s -> DspSettings(s.dspReplayGain, s.dspTone, s.dspEq, s.dspChannel, s.dspDither, bypassed = dspBypassed(s.bitPerfectUsb, usbOutput)) } } }
+                    .let { sink -> DspAudioSink(sink, loudness = FileLoudnessStore(java.io.File(filesDir, "dsp/loudness.json"))) { container.settings.state.value.let { s -> DspSettings(s.dspReplayGain, s.dspTone, s.dspEq, s.dspChannel, s.dspDither, bypassed = dspBypassed(s.bitPerfectUsb, usbOutput), playbackEffects = s.playbackEffects) } } }
         }
             .setEnableAudioFloatOutput(useFloatOutput(container.settings.state.value))
+            .setEnableAudioTrackPlaybackParams(true)
         val baseMediaSourceFactory = DefaultMediaSourceFactory(CadenceDataSourceFactory(this, streams))
             .setDrmSessionManagerProvider { item ->
                 if (item.localConfiguration?.drmConfiguration == null) {
@@ -108,6 +110,8 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         val aacCache = app.cadence.backend.engine.stream.WebPlayback.aacCache(applicationContext)
+        val fileWave = FileWaveMeasure { id, levels -> container.wave.publishFileWave(id, levels) }
+            .also { this.fileWave = it }
         val mediaSourceFactory = object : androidx.media3.exoplayer.source.MediaSource.Factory {
             override fun setDrmSessionManagerProvider(drmSessionManagerProvider: androidx.media3.exoplayer.drm.DrmSessionManagerProvider) =
                 apply { baseMediaSourceFactory.setDrmSessionManagerProvider(drmSessionManagerProvider) }
@@ -156,9 +160,21 @@ class PlaybackService : MediaSessionService() {
         secondaryPlayer?.let { attachDeckQueueListeners(it, refreshQueueWindow) }
         // The waveform is credited to the position that is audible, whether or not a screen shows it.
         scope.launch {
+            var measuredTrackId: String? = null
             while (true) {
                 delay(50)
                 val p = activePlayer ?: continue
+                val item = p.currentMediaItem
+                if (item != null && item.mediaId != measuredTrackId) {
+                    measuredTrackId = item.mediaId
+                    val uri = item.localConfiguration?.uri?.toString().orEmpty()
+                    val webId = app.cadence.backend.engine.stream.WebPlayback.trackIdOf(uri)
+                    if (webId != null) {
+                        aacCache.cachedFile(webId)?.let { fileWave.measureFile(item.mediaId, it) }
+                    } else if (uri.startsWith("file://")) {
+                        android.net.Uri.parse(uri).path?.let { fileWave.measureFile(item.mediaId, java.io.File(it)) }
+                    }
+                }
                 val duration = p.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
                 container.wave.tick(
                     nowUs = System.nanoTime() / 1000,
@@ -177,6 +193,14 @@ class PlaybackService : MediaSessionService() {
                 activePlayer?.skipSilenceEnabled = enabled
                 secondaryPlayer?.skipSilenceEnabled = enabled
             }
+        }
+        scope.launch {
+            container.settings.state
+                .map { s -> s.playbackEffects.speed to s.bitPerfectUsb }
+                .distinctUntilChanged()
+                .collect {
+                    activePlayer?.playbackParameters = userPlaybackParameters()
+                }
         }
         watchUsbOutput()
 
@@ -200,6 +224,13 @@ class PlaybackService : MediaSessionService() {
 
     @Volatile private var activePlayer: ExoPlayer? = null
     @Volatile private var secondaryPlayer: ExoPlayer? = null
+
+    private fun userPlaybackParameters(): PlaybackParameters {
+        val s = container.settings.state.value
+        val spd = s.playbackEffects.speed
+        if (!spd.enabled || dspBypassed(s.bitPerfectUsb, usbOutput)) return PlaybackParameters.DEFAULT
+        return PlaybackParameters(spd.clampedSpeed, spd.effectivePitch)
+    }
 
     private data class PlanCacheKey(
         val outId: String,
@@ -410,7 +441,7 @@ class PlaybackService : MediaSessionService() {
         oldPrimary.playbackParameters = PlaybackParameters.DEFAULT
 
         newPrimary.volume = 1f
-        newPrimary.playbackParameters = PlaybackParameters.DEFAULT
+        newPrimary.playbackParameters = userPlaybackParameters()
         newPrimary.repeatMode = repeatMode
         newPrimary.shuffleModeEnabled = shuffleEnabled
         if (before.isNotEmpty()) newPrimary.addMediaItems(0, before)
@@ -470,6 +501,8 @@ class PlaybackService : MediaSessionService() {
             // A queue that was only restored at launch downloads nothing until it is played.
             val idle = player.playbackState == Player.STATE_IDLE && !player.playWhenReady
             val aacCache = app.cadence.backend.engine.stream.WebPlayback.aacCache(applicationContext)
+        val fileWave = FileWaveMeasure { id, levels -> container.wave.publishFileWave(id, levels) }
+            .also { this.fileWave = it }
             if (idle) {
                 streams.setWindow(null, null, null, config)
                 aacCache.setWindow(emptyList(), config.cacheBytes)
@@ -545,6 +578,7 @@ class PlaybackService : MediaSessionService() {
         val audio = getSystemService(android.media.AudioManager::class.java) ?: return
         fun refresh() {
             usbOutput = audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any { isUsbOutput(it.type) }
+            activePlayer?.playbackParameters = userPlaybackParameters()
         }
         refresh()
         val callback = object : android.media.AudioDeviceCallback() {
@@ -563,6 +597,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        fileWave?.close()
+        fileWave = null
         networkCallback?.let { cb -> runCatching { getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } }
         networkCallback = null
         scope.cancel()

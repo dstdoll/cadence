@@ -32,7 +32,7 @@ class DitherEngineTest {
     @Test
     fun ditherMakesTheAverageTrackTheTrueSubLsbValue() {
         // Plain rounding of 0.3 LSB is always 0; dither must recover 0.3 on average.
-        for (type in listOf(DitherType.Rectangular, DitherType.Triangular, DitherType.Shaped)) {
+        for (type in listOf(DitherType.Rectangular, DitherType.Triangular, DitherType.Shaped, DitherType.Shaped2)) {
             val (mean, _) = stats(type)
             assertEquals("$type mean", lsb, mean, 0.01)
         }

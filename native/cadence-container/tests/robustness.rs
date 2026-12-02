@@ -5,7 +5,9 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use cadence_container::{clear_fragment, clear_init, clear_segment, decrypt_samples, parse_fragment, parse_init};
+use cadence_container::{
+    clear_fragment, clear_init, clear_segment, clear_segment_video_variable, decrypt_samples, parse_fragment, parse_init,
+};
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -248,6 +250,9 @@ fn exercise(init_bytes: &[u8], segment_bytes: &[u8]) {
     let Ok(init) = parse_init(init_bytes) else { return };
     let _ = clear_segment(segment_bytes, &init, xor);
     let _ = clear_fragment(segment_bytes, &init, xor);
+    // The variable-length clear rebuilds the mdat, so it takes whole samples as `Vec`s; the
+    // decrypted lengths are deliberately off by one to exercise the offset/size patching.
+    let _ = clear_segment_video_variable(segment_bytes, &init, &mut |buf: &[u8]| Ok(vec![0xA5; buf.len() + 1]));
     if let Ok(fragment) = parse_fragment(segment_bytes, &init) {
         let mut copy = segment_bytes.to_vec();
         let _ = decrypt_samples(&mut copy, &fragment, xor);

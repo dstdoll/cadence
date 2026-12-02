@@ -118,10 +118,22 @@ fun CadenceTheme(settings: UserSettings, artworkSeed: Color?, content: @Composab
         }
     }
     val scheme = animatedScheme(target, enabled = !settings.reduceMotion)
+    val glassTokens = remember(scheme, dark, settings.pureBlack, settings.contrast, settings.glassStyle, settings.reduceMotion) {
+        resolveGlassColors(
+            scheme = scheme,
+            dark = dark,
+            pureBlack = settings.pureBlack,
+            highContrast = settings.contrast == ContrastLevel.High,
+            glassEnabled = settings.glassStyle,
+            supportsBlur = ApiCompat.supportsRenderEffect() && !settings.reduceMotion,
+        )
+    }
 
     androidx.compose.runtime.CompositionLocalProvider(
         LocalMonochrome provides (settings.colorSource == ColorSource.Monochrome || settings.grayscaleArtwork),
         LocalReduceMotion provides settings.reduceMotion,
+        LocalGlassEnabled provides settings.glassStyle,
+        LocalGlassTokens provides glassTokens,
     ) {
         MaterialExpressiveTheme(
             colorScheme = scheme,

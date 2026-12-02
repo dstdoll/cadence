@@ -5,7 +5,7 @@ use std::path::Path;
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, JNI_ERR};
 use jni::JNIEnv;
-use cadence_container::{clear_init, clear_segment, decrypt_samples, parse_fragment, parse_init, Mp4Muxer, TrackMetadata, TrackSpec};
+use cadence_container::{clear_init, clear_segment, clear_segment_video_variable, decrypt_samples, parse_fragment, parse_init, Mp4Muxer, TrackMetadata, TrackSpec};
 
 fn error(env: &mut JNIEnv, message: &str) -> jint {
     let _ = env.throw_new("java/io/IOException", message);
@@ -85,6 +85,22 @@ fn load_native_symbol(name: &[u8]) -> Result<SampleDecryptorFn, String> {
 
 fn load_native_decryptor() -> Result<SampleDecryptorFn, String> {
     load_native_symbol(b"core_wrapper_decrypt_sample\0")
+}
+
+type VideoDecryptorFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize) -> i64;
+
+fn load_native_video_decryptor() -> Result<VideoDecryptorFn, String> {
+    unsafe {
+        let handle = libc::dlopen(c"libcadence-native.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        if handle.is_null() {
+            return Err("libcadence-native.so not loadable".to_string());
+        }
+        let sym = libc::dlsym(handle, c"core_wrapper_decrypt_video_sample".as_ptr());
+        if sym.is_null() {
+            return Err("core_wrapper_decrypt_video_sample not found".to_string());
+        }
+        Ok(std::mem::transmute::<*mut c_void, VideoDecryptorFn>(sym))
+    }
 }
 
 fn load_native_m4p_decryptor() -> Result<SampleDecryptorFn, String> {
@@ -266,6 +282,54 @@ pub extern "system" fn Java_app_cadence_backend_engine_media_NativeDrm_clearSegm
     match env.byte_array_from_slice(&clear) {
         Ok(a) => a.into_raw(),
         Err(_) => throw_null(&mut env, "cannot allocate clear segment"),
+    }
+}
+
+/// Decrypts one HLS video segment with the FairPlay video context `kd` and returns its clear form.
+#[no_mangle]
+pub extern "system" fn Java_app_cadence_backend_engine_media_NativeDrm_clearVideoSegment(
+    mut env: JNIEnv,
+    _class: JClass,
+    kd: jni::sys::jlong,
+    init: jni::objects::JByteArray,
+    segment: jni::objects::JByteArray,
+) -> jni::sys::jbyteArray {
+    if kd == 0 {
+        return throw_null(&mut env, "null kd context");
+    }
+    let init = match env.convert_byte_array(&init) {
+        Ok(v) => v,
+        Err(_) => return throw_null(&mut env, "cannot read init bytes"),
+    };
+    let segment = match env.convert_byte_array(&segment) {
+        Ok(v) => v,
+        Err(_) => return throw_null(&mut env, "cannot read segment bytes"),
+    };
+    let parsed_init = match parse_init(&init) {
+        Ok(v) => v,
+        Err(e) => return throw_null(&mut env, &format!("parse init: {e:?}")),
+    };
+    let decrypt_fn = match load_native_video_decryptor() {
+        Ok(f) => f,
+        Err(e) => return throw_null(&mut env, &e),
+    };
+    let clear = match clear_segment_video_variable(&segment, &parsed_init, &mut |sample| {
+        let cap = sample.len() + 64;
+        let mut out = vec![0u8; cap];
+        let rc = unsafe { decrypt_fn(kd as *mut c_void, sample.as_ptr(), sample.len(), out.as_mut_ptr(), cap) };
+        if rc < 0 {
+            return Err(format!("video sample decrypt failed: {rc}"));
+        }
+        let actual = (rc as usize).min(cap);
+        out.truncate(actual);
+        Ok(out)
+    }) {
+        Ok(v) => v,
+        Err(e) => return throw_null(&mut env, &format!("clear video segment: {e:?}")),
+    };
+    match env.byte_array_from_slice(&clear) {
+        Ok(a) => a.into_raw(),
+        Err(_) => throw_null(&mut env, "cannot allocate clear video segment"),
     }
 }
 

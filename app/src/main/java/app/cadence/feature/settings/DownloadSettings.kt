@@ -120,7 +120,7 @@ internal fun DownloadsPanel(onBack: () -> Unit, onOpen: (SettingsPage) -> Unit) 
 
 @Composable
 private fun folderDigest(s: UserSettings): String {
-    val overrides = listOfNotNull(s.albumTreeUri, s.playlistTreeUri, s.singleTreeUri).size
+    val overrides = listOfNotNull(s.albumTreeUri, s.playlistTreeUri, s.singleTreeUri, s.videoTreeUri).size
     val base = friendlyTree(s.downloadTreeUri) ?: "Music/Cadence"
     return if (overrides == 0) base else pluralStringResource(R.plurals.set_digest_overrides, overrides, base, overrides)
 }
@@ -170,6 +170,9 @@ internal fun DownloadFilesPanel(onBack: () -> Unit) {
                 }
                 FolderRow(stringResource(R.string.set_singles), s.singleTreeUri, stringResource(R.string.set_same_as_default)) { uri ->
                     store.update { it.copy(singleTreeUri = uri) }
+                }
+                FolderRow(stringResource(R.string.set_videos), s.videoTreeUri, "Movies/Cadence") { uri ->
+                    store.update { it.copy(videoTreeUri = uri) }
                 }
             }
         }
@@ -541,6 +544,23 @@ internal fun DownloadTagsPanel(onBack: () -> Unit) {
                     Label(stringResource(R.string.set_lyrics_format))
                     Connected(listOf("lrc", "ttml", "srt", "txt"), s.lyricsFormat, { it.uppercase() }) { v ->
                         store.update { it.copy(lyricsFormat = v) }
+                    }
+                }
+            }
+        }
+        item(key = "videoSubtitles") {
+            SettingsGroup {
+                Label(stringResource(R.string.set_video_subtitles), stringResource(R.string.set_video_subtitles_sub))
+                Connected(
+                    app.cadence.state.settings.VideoSubtitleMode.entries,
+                    s.videoSubtitleMode,
+                    { stringResource(it.labelRes) },
+                ) { v -> store.update { it.copy(videoSubtitleMode = v) } }
+                if (s.videoSubtitleMode != app.cadence.state.settings.VideoSubtitleMode.Off) {
+                    Spacer(Modifier.height(8.dp))
+                    Label(stringResource(R.string.set_video_subtitle_format))
+                    Connected(listOf("srt", "vtt", "ttml", "lrc"), s.videoSubtitleFormat, { it.uppercase() }) { v ->
+                        store.update { it.copy(videoSubtitleFormat = v) }
                     }
                 }
             }

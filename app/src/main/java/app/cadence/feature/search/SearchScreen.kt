@@ -169,6 +169,12 @@ fun SearchScreen() {
     val results by produceState(SearchResults(emptyList(), emptyMap()), searchScope, query, submitted) {
         if (submitted && query.isNotBlank()) value = c.backend.search.search(query, searchScope)
     }
+    val videoResults by produceState<List<app.cadence.backend.model.MusicVideo>>(emptyList(), searchScope, query, submitted) {
+        value = if (submitted && query.isNotBlank() && searchScope.libraryTrackIds == null) {
+            c.videos.search(query, limit = 20).videos
+        } else emptyList()
+    }
+    var videosTab by rememberSaveable { mutableStateOf(false) }
     val suggestions by produceState(Suggestions(emptyList(), emptyList()), searchScope, query) {
         if (query.isBlank()) { value = Suggestions(emptyList(), emptyList()); return@produceState }
         delay(SUGGEST_DEBOUNCE_MS) // a real backend shouldn't get a request per keystroke
@@ -199,7 +205,7 @@ fun SearchScreen() {
                     PrimaryTabRow(selectedTabIndex = scope.ordinal, containerColor = Color.Transparent) {
                         Scope.entries.forEach { s -> Tab(selected = scope == s, onClick = { scope = s }, text = { Text(stringResource(s.label)) }) }
                     }
-                    if (submitted) Results(results, tab, { tab = it }, nav, c)
+                    if (submitted) Results(results, videoResults, videosTab, { videosTab = it }, tab, { tab = it; videosTab = false }, nav, c)
                     else Suggestions(query, suggestions, onComplete = { submit(it) }, nav = nav, c = c)
                 }
             }
@@ -327,26 +333,58 @@ private fun Suggestions(
 
 @Composable
 private fun Results(
-    results: SearchResults, tab: HitType?, onTab: (HitType?) -> Unit, nav: Navigator, c: AppContainer,
+    results: SearchResults,
+    videoResults: List<app.cadence.backend.model.MusicVideo>,
+    videosTab: Boolean,
+    onVideosTab: (Boolean) -> Unit,
+    tab: HitType?,
+    onTab: (HitType?) -> Unit,
+    nav: Navigator,
+    c: AppContainer,
 ) {
-    if (results.isEmpty) {
+    if (results.isEmpty && videoResults.isEmpty()) {
         Text(stringResource(R.string.search_nothing_matches), Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     val types = HitType.entries.filter { it in results.byType }
     Column {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterChip(tab == null, { onTab(null) }, label = { Text(stringResource(R.string.search_top_results)) })
-            types.forEach { t -> FilterChip(tab == t, { onTab(t) }, label = { Text(searchTypeLabel(t)) }) }
+            FilterChip(!videosTab && tab == null, { onVideosTab(false); onTab(null) }, label = { Text(stringResource(R.string.search_top_results)) })
+            types.forEach { t -> FilterChip(!videosTab && tab == t, { onVideosTab(false); onTab(t) }, label = { Text(searchTypeLabel(t)) }) }
+            if (videoResults.isNotEmpty()) {
+                FilterChip(videosTab, { onVideosTab(true) }, label = { Text(stringResource(R.string.video_tab)) })
+            }
         }
-        val list = if (tab == null) results.top else results.byType[tab].orEmpty()
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = LocalBottomInset.current + 16.dp)) {
-            val rows = list.uniqueByKey()
-            val ambiguous = ambiguousArtistNames(rows)
-            items(rows, key = { it.key }) { hit -> HitRow(hit, nav, c, ambiguous) }
+        if (videosTab) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = LocalBottomInset.current + 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                items(videoResults, key = { "v-" + it.id }) { v ->
+                    app.cadence.feature.video.VideoCard(
+                        video = v,
+                        onClick = { app.cadence.feature.video.openMusicVideo(ctx, it) },
+                        modifier = Modifier.fillMaxWidth(),
+                        width = 360.dp,
+                    )
+                }
+            }
+        } else {
+            val list = if (tab == null) results.top else results.byType[tab].orEmpty()
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = LocalBottomInset.current + 16.dp)) {
+                val rows = list.uniqueByKey()
+                val ambiguous = ambiguousArtistNames(rows)
+                items(rows, key = { it.key }) { hit -> HitRow(hit, nav, c, ambiguous) }
+                if (tab == null && videoResults.isNotEmpty()) {
+                    item(key = "videos-h") {
+                        app.cadence.feature.video.VideoShelfHeader(stringResource(R.string.video_music_videos)) { onVideosTab(true) }
+                    }
+                    item(key = "videos-row") {
+                        app.cadence.feature.video.VideoRow(videoResults.take(10)) { app.cadence.feature.video.openMusicVideo(ctx, it) }
+                    }
+                }
+            }
         }
     }
 }

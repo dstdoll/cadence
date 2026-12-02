@@ -127,6 +127,8 @@ internal fun AppearancePanel(onBack: () -> Unit) {
         item(key = "look") {
             SettingsGroup {
                 SwitchRow(stringResource(R.string.set_pure_black), stringResource(R.string.set_pure_black_sub), s.pureBlack) { v -> set { it.copy(pureBlack = v) } }
+                SwitchRow(stringResource(R.string.set_glass_style), stringResource(R.string.set_glass_style_sub), s.glassStyle) { v -> set { it.copy(glassStyle = v) } }
+                SwitchRow(stringResource(R.string.set_video_ambient), stringResource(R.string.set_video_ambient_sub), s.videoAmbientMode) { v -> set { it.copy(videoAmbientMode = v) } }
                 SwitchRow(stringResource(R.string.set_grayscale_artwork), null, s.grayscaleArtwork) { v -> set { it.copy(grayscaleArtwork = v) } }
                 SwitchRow(stringResource(R.string.set_motion_covers), stringResource(R.string.set_motion_covers_sub), s.motionCovers) { v -> set { it.copy(motionCovers = v) } }
                 SwitchRow(stringResource(R.string.set_show_quality), stringResource(R.string.set_show_quality_sub), s.showQuality) { v -> set { it.copy(showQuality = v) } }
@@ -247,6 +249,31 @@ internal fun SoundPanel(onBack: () -> Unit) {
                     },
                 )
                 Connected(listOf("off", "spatial", "atmos"), s.streamAtmos, { atmosLabel(it) }) { v -> set { it.copy(streamAtmos = v) } }
+                Label(stringResource(R.string.set_video_hdr), stringResource(R.string.set_video_hdr_sub))
+                Connected(
+                    listOf("auto", "on", "off"),
+                    s.videoHdr,
+                    {
+                        when (it) {
+                            "on" -> stringResource(R.string.set_video_hdr_on)
+                            "off" -> stringResource(R.string.set_video_hdr_off)
+                            else -> stringResource(R.string.set_video_auto)
+                        }
+                    },
+                ) { v -> set { it.copy(videoHdr = v) } }
+                Label(stringResource(R.string.set_video_quality), stringResource(R.string.set_video_quality_sub))
+                Connected(
+                    listOf("auto", "max", "1080", "720"),
+                    s.videoQuality,
+                    {
+                        when (it) {
+                            "max" -> stringResource(R.string.set_video_max)
+                            "1080" -> "1080p"
+                            "720" -> "720p"
+                            else -> stringResource(R.string.set_video_auto)
+                        }
+                    },
+                ) { v -> set { it.copy(videoQuality = v) } }
                 SwitchRow(
                     stringResource(R.string.set_hires_output), stringResource(R.string.set_hires_sub), s.hiResOutput,
                     note = if (s.skipSilence) stringResource(R.string.set_hires_sub_skip) else null,

@@ -26,10 +26,31 @@ class AppContainer(context: Context) {
     /** The only line that knows which backend is in use; see app.cadence.backend.api.Backend. */
     val backend: BackendServices = Backend.create(context)
     val repository: MusicRepository = backend.catalog
+    val videos: app.cadence.backend.api.VideoService = backend.videos
     val settings = JsonStore(context, scope, "settings", UserSettings.serializer(), UserSettings())
     val updates = app.cadence.state.UpdateChecker(context, settings, scope)
     val library = JsonStore(context, scope, "library", UserLibrary.serializer(), UserLibrary())
-    val player by lazy { PlayerController(context, repository, backend.recommendations, library, settings, scope) }
+    val videoPlayer: app.cadence.playback.VideoPlaybackManager by lazy {
+        app.cadence.playback.VideoPlaybackManager(
+            context = context,
+            search = backend.search,
+            repository = repository,
+            settings = settings,
+            scope = scope,
+            onPauseAudio = { player.pause() },
+        )
+    }
+    val player by lazy {
+        PlayerController(
+            context,
+            repository,
+            backend.recommendations,
+            library,
+            settings,
+            scope,
+            onAudioPlayStarted = { videoPlayer.stop() },
+        )
+    }
 
 
     /** Audio analysis from the playback service (levels and waveform energy), read by Now Playing. */
@@ -41,10 +62,12 @@ class AppContainer(context: Context) {
     init {
         // Feed the download engine the moment settings exist, then on every edit.
         DownloadEngine.configure(settings.state.value.toDownloadPreferences())
+        videos.setHdrMode(settings.state.value.videoHdr)
         scope.launch {
             settings.state.collect {
                 DownloadEngine.configure(it.toDownloadPreferences())
                 app.cadence.backend.lyrics.AmllLyrics.enabled = it.amllLyricsFallback
+                videos.setHdrMode(it.videoHdr)
             }
         }
         updates.checkIfDue()
@@ -81,6 +104,7 @@ internal fun UserSettings.toDownloadPreferences() = DownloadPreferences(
     albumTreeUri = albumTreeUri,
     playlistTreeUri = playlistTreeUri,
     singleTreeUri = singleTreeUri,
+    videoTreeUri = videoTreeUri,
     albumFolderTemplate = albumFolderTemplate,
     trackFileTemplate = trackFileTemplate,
     playlistFolderTemplate = playlistFolderTemplate,

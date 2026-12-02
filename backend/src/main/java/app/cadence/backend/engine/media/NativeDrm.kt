@@ -51,4 +51,10 @@ object NativeDrm {
      * Throws IOException when the segment cannot be parsed or a sample fails to decrypt.
      */
     external fun clearSegment(kd: Long, init: ByteArray, segment: ByteArray): ByteArray
+
+    /**
+     * One HLS video segment decrypted with the FairPlay video context [kd], rebuilding variable-length
+     * clear AVCC samples into a plain fragmented MP4 segment.
+     */
+    external fun clearVideoSegment(kd: Long, init: ByteArray, segment: ByteArray): ByteArray
 }

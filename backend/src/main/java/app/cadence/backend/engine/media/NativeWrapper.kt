@@ -48,6 +48,7 @@ object NativeWrapper {
     external fun resolves(host: String): Boolean
     external fun m3u8(adamId: String): String?
     external fun kd(adamId: String, keyUri: String): Long
+    external fun kdVideo(adamId: String, keyUri: String): Long
     external fun decryptSample(kd: Long, sample: ByteArray): ByteArray?
 
     data class M4pAsset(val url: String, val decryptorCtx: Long)

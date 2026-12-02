@@ -70,6 +70,18 @@ class DebugReceiver : BroadcastReceiver() {
             DownloadEngine.configure(DownloadEngine.preferences.copy(atmos = mode))
             CadenceLog.i("download", "debug download atmos -> $mode")
         }
+        if (intent.action == "app.cadence.DEBUG_VIDEO") {
+            val videoId = intent.getStringExtra("videoId").orEmpty()
+            if (videoId.isNotBlank()) {
+                context.startActivity(
+                    Intent(context, VideoActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        putExtra(VideoActivity.EXTRA_VIDEO_ID, videoId)
+                    },
+                )
+            }
+            return
+        }
         if (intent.action == "app.cadence.DEBUG_DOWNLOAD") {
             CadenceLog.i("download", "receiver hit trackId=" + intent.getStringExtra("trackId"))
             val trackId = intent.getStringExtra("trackId").orEmpty()

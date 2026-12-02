@@ -13,6 +13,7 @@ interface BackendServices {
     val search: SearchService
     val recommendations: RecommendationService
     val auth: AuthService
+    val videos: VideoService
 }
 
 /** Builds the backend the whole app runs on: Apple Music's catalogue, search and sign-in. */

@@ -58,5 +58,6 @@ private fun describe(type: DitherType): String = when (type) {
     DitherType.Rectangular -> stringResource(R.string.set_dither_desc_rect)
     DitherType.Triangular -> stringResource(R.string.set_dither_desc_tri)
     DitherType.Shaped -> stringResource(R.string.set_dither_desc_shaped)
+    DitherType.Shaped2 -> stringResource(R.string.set_dither_desc_shaped2)
     DitherType.None -> ""
 }

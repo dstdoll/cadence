@@ -21,6 +21,7 @@ object DownloadKind {
     const val SINGLE = "single"
     const val ALBUM = "album"
     const val PLAYLIST = "playlist"
+    const val VIDEO = "video"
 }
 
 /**
@@ -32,6 +33,7 @@ data class DownloadPreferences(
     val albumTreeUri: String? = null,
     val playlistTreeUri: String? = null,
     val singleTreeUri: String? = null,
+    val videoTreeUri: String? = null,
     val albumFolderTemplate: String = "{artist}/{album}",
     val trackFileTemplate: String = "{track:02d} {title}",
     val playlistFolderTemplate: String = "{playlist}",
@@ -107,6 +109,7 @@ data class DownloadPreferences(
     fun treeFor(kind: String): String? = when (kind) {
         DownloadKind.ALBUM -> albumTreeUri ?: defaultTreeUri
         DownloadKind.PLAYLIST -> playlistTreeUri ?: defaultTreeUri
+        DownloadKind.VIDEO -> videoTreeUri ?: defaultTreeUri
         else -> singleTreeUri ?: defaultTreeUri
     }
 

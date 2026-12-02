@@ -6,9 +6,14 @@ import app.cadence.backend.api.BackendServices
 import app.cadence.backend.api.MusicRepository
 import app.cadence.backend.api.RecommendationService
 import app.cadence.backend.api.SearchService
+import app.cadence.backend.api.VideoService
 import app.cadence.backend.engine.AmpConfig
 import app.cadence.backend.engine.AmpEngine
+import app.cadence.backend.engine.stream.HdrMode
+import app.cadence.backend.engine.stream.VideoCatalog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 /**
@@ -78,6 +83,53 @@ class RealBackend(context: Context, config: AmpConfig) : BackendServices {
     override val search: SearchService = RealSearchService(this.catalogImpl)
     override val recommendations: RecommendationService = RealRecommendationService(this.catalogImpl)
     override val auth: AuthService = RealAuthService(context, store)
+    override val videos: VideoService = object : VideoService {
+        private val appContext = context.applicationContext
+        override suspend fun search(query: String, limit: Int, offset: Int) =
+            withContext(Dispatchers.IO) { VideoCatalog.searchPage(appContext, query, limit, offset) }
+        override suspend fun charts(limit: Int, offset: Int) =
+            withContext(Dispatchers.IO) { VideoCatalog.trendingPage(appContext, limit, offset) }
+        override suspend fun artistVideos(artistId: String, artistName: String, limit: Int, offset: Int) =
+            withContext(Dispatchers.IO) {
+                val page = VideoCatalog.artistVideosPage(appContext, artistId, limit, offset)
+                if (page.videos.isEmpty() && !page.isFailure && artistName.isNotBlank()) {
+                    VideoCatalog.videosOfArtistNamePage(appContext, artistName, limit, offset)
+                } else page
+            }
+        override suspend fun albumVideos(
+            albumTitle: String,
+            artistName: String,
+            albumId: String,
+            trackTitles: List<String>,
+            limit: Int,
+            offset: Int,
+        ) = withContext(Dispatchers.IO) {
+            VideoCatalog.albumVideosPage(appContext, albumTitle, artistName, albumId, trackTitles, limit, offset)
+        }
+        override suspend fun get(videoId: String) =
+            withContext(Dispatchers.IO) { VideoCatalog.get(appContext, videoId) }
+        override suspend fun savePreview(
+            video: app.cadence.backend.model.MusicVideo,
+            treeUri: String?,
+            lyrics: app.cadence.backend.model.Lyrics,
+            saveExternalSubtitle: Boolean,
+            subtitleFormat: String,
+        ): Result<String> = withContext(Dispatchers.IO) {
+            runCatching {
+                app.cadence.backend.engine.stream.VideoDownloader.savePreviewAndSubtitles(
+                    appContext,
+                    video,
+                    treeUri,
+                    lyrics,
+                    saveExternalSubtitle,
+                    subtitleFormat,
+                ).savedPathLabel
+            }
+        }
+        override fun setHdrMode(mode: String) {
+            HdrMode.mode = mode
+        }
+    }
 
     init {
         // Streaming playback resolves a track from the master URL its catalogue row carries.

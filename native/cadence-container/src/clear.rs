@@ -11,7 +11,7 @@
 //! the encryption boxes. A fragment keeps its exact byte length, so the position of every
 //! segment in the clear stream is known from the playlist before any of it is downloaded.
 
-use crate::boxes::{boxed, child, children};
+use crate::boxes::{boxed, child, children, u32_at};
 use crate::parse::{Fragment, InitSegment, ParseError};
 
 #[derive(Debug)]
@@ -21,6 +21,12 @@ pub enum ClearError {
     Decrypt(String),
     /// A `senc` subsample table describes more bytes than its sample holds.
     SubsampleOutOfRange { sample: usize },
+    /// A clear sample changed length but the fragment's `trun` cannot describe the new layout:
+    /// the run carries no per-sample `sample_size`, or it is the first run of its `traf` and has
+    /// no `data_offset` to anchor the rebuilt `mdat`.
+    UnsupportedVariableLayout { sample: usize },
+    /// The rebuilt segment no longer fits the 32-bit box size the input used.
+    SegmentTooLarge,
 }
 
 impl From<ParseError> for ClearError {
@@ -67,13 +73,14 @@ fn clear_stsd(body: &[u8]) -> Result<Vec<u8>, ParseError> {
     let header = body.get(..8).ok_or(ParseError::Truncated("stsd"))?;
     let mut out = header.to_vec();
     for entry in children(&body[8..]) {
-        if &entry.kind != b"enca" {
+        if &entry.kind != b"enca" && &entry.kind != b"encv" {
             out.extend(boxed(&entry.kind, entry.body));
             continue;
         }
-        // AudioSampleEntry fixed fields (28 bytes), then its child boxes.
-        let fixed = entry.body.get(..28).ok_or(ParseError::Truncated("audio sample entry"))?;
-        let extensions = &entry.body[28..];
+        // AudioSampleEntry fixed fields (28 bytes) or VisualSampleEntry (78); child boxes follow.
+        let fixed_len = if &entry.kind == b"encv" { 78 } else { 28 };
+        let fixed = entry.body.get(..fixed_len).ok_or(ParseError::Truncated(if fixed_len == 78 { "visual sample entry" } else { "audio sample entry" }))?;
+        let extensions = &entry.body[fixed_len..];
         let format = child(extensions, b"sinf")
             .and_then(|sinf| child(sinf.body, b"frma"))
             .and_then(|frma| frma.body.get(..4))
@@ -118,6 +125,22 @@ where
     Ok(())
 }
 
+/// Like [decrypt_samples], but hands each **whole sample** to `decrypt` and ignores the `senc`
+/// subsample table. Video FairPlay encrypts per NAL with Apple's KD, so the KD entry point wants
+/// the complete AVCC sample; splitting it into cbcs ranges produces corrupt frames.
+pub fn decrypt_samples_whole<F>(segment: &mut [u8], fragment: &Fragment, mut decrypt: F) -> Result<(), ClearError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    for (index, sample) in fragment.samples.iter().enumerate() {
+        let start = sample.offset;
+        let end = start + sample.size as usize;
+        let bytes = segment.get_mut(start..end).ok_or(ParseError::SampleOutOfRange { sample: index })?;
+        decrypt(bytes).map_err(ClearError::Decrypt)?;
+    }
+    Ok(())
+}
+
 /// Returns `segment` (a `moof` and its `mdat`) with its samples decrypted and its encryption
 /// boxes blanked. The result has the same length and the same sample layout as the input.
 pub fn clear_fragment<F>(segment: &[u8], init: &InitSegment, decrypt: F) -> Result<Vec<u8>, ClearError>
@@ -133,9 +156,37 @@ where
     Ok(out)
 }
 
+fn clear_fragment_whole<F>(segment: &[u8], init: &InitSegment, decrypt: &mut F) -> Result<Vec<u8>, ClearError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    let fragment = crate::parse::parse_fragment(segment, init)?;
+    let mut out = segment.to_vec();
+    decrypt_samples_whole(&mut out, &fragment, decrypt)?;
+    for at in encryption_box_kinds(segment) {
+        out[at..at + 4].copy_from_slice(b"free");
+    }
+    Ok(out)
+}
+
 /// Clears one HLS media segment: every `moof`+`mdat` pair in it is decrypted, and boxes that
 /// carry no samples (`styp`, `prft`, `emsg`...) pass through untouched. Same length as the input.
 pub fn clear_segment<F>(segment: &[u8], init: &InitSegment, mut decrypt: F) -> Result<Vec<u8>, ClearError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    clear_segment_impl(segment, init, &mut decrypt, false)
+}
+
+/// [clear_segment] for video: whole AVCC samples go to the video KD entry point, not subsample ranges.
+pub fn clear_segment_video<F>(segment: &[u8], init: &InitSegment, mut decrypt: F) -> Result<Vec<u8>, ClearError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    clear_segment_impl(segment, init, &mut decrypt, true)
+}
+
+fn clear_segment_impl<F>(segment: &[u8], init: &InitSegment, decrypt: &mut F, whole: bool) -> Result<Vec<u8>, ClearError>
 where
     F: FnMut(&mut [u8]) -> Result<(), String>,
 {
@@ -157,13 +208,240 @@ where
         let mdat = (i + 1..top.len())
             .find(|&j| &top[j].kind == b"mdat")
             .ok_or(ParseError::Missing("mdat after moof"))?;
-        out.extend(clear_fragment(&segment[top[i].start..end_of(mdat)], init, &mut decrypt)?);
+        if whole {
+            out.extend(clear_fragment_whole(&segment[top[i].start..end_of(mdat)], init, &mut *decrypt)?);
+        } else {
+            out.extend(clear_fragment(&segment[top[i].start..end_of(mdat)], init, &mut *decrypt)?);
+        }
         fragments += 1;
         i = mdat + 1;
     }
     if fragments == 0 {
         return Err(ParseError::Missing("moof").into());
     }
+    Ok(out)
+}
+
+/// [clear_segment] for video whose clear samples may be a different length than the protected
+/// ones returned by the KD.
+///
+/// FairPlay's video KD entry point returns a whole clear AVCC sample, and that sample can be one
+/// byte longer or a few bytes shorter than the protected sample it came from. An in-place
+/// transform cannot express that, so this path rebuilds each `mdat` from the clear samples and
+/// patches, inside the still same-sized `moof`, only the fields that describe where they live:
+///
+/// * each `trun`'s `data_offset` (flag `0x000001`), recomputed as
+///   `moof_size + mdat_header + cursor` **relative to the start of its `moof`**;
+/// * each sample's `sample_size` (flag `0x000200`), whenever its clear length differs.
+///
+/// Runs keep their order, `cursor` advances by the clear lengths, and each following
+/// `moof`+`mdat` pair is simply appended after the previous one: its own offsets stay valid
+/// because they are relative to its `moof`, even though its absolute position moved.
+///
+/// As in [clear_segment_video], every sample is handed to `decrypt` whole (the complete AVCC
+/// sample, not its `senc` subsample ranges) and the returned bytes become the clear sample.
+///
+/// The `moof` must use `default-base-is-moof` (an absolute `base_data_offset` is rejected by the
+/// fragment parser) and every first run of a `traf` that changes layout must carry a
+/// `data_offset`. Encryption boxes are blanked exactly as [clear_segment] does. Unlike
+/// [clear_segment_video], the returned segment's length may differ from the input's.
+pub fn clear_segment_video_variable(
+    segment: &[u8],
+    init: &InitSegment,
+    decrypt: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, ClearError> {
+    let top = children(segment);
+    let consumed = top.last().map_or(0, |b| b.body_start + b.body.len());
+    if consumed != segment.len() {
+        return Err(ParseError::Truncated("media segment box").into());
+    }
+    let end_of = |i: usize| top[i].body_start + top[i].body.len();
+    let mut out = Vec::with_capacity(segment.len());
+    let mut fragments = 0usize;
+    let mut i = 0usize;
+    while i < top.len() {
+        if &top[i].kind != b"moof" {
+            out.extend_from_slice(&segment[top[i].start..end_of(i)]);
+            i += 1;
+            continue;
+        }
+        let mdat = (i + 1..top.len())
+            .find(|&j| &top[j].kind == b"mdat")
+            .ok_or(ParseError::Missing("mdat after moof"))?;
+        out.extend(clear_fragment_video_variable(&segment[top[i].start..end_of(mdat)], init, decrypt)?);
+        fragments += 1;
+        i = mdat + 1;
+    }
+    if fragments == 0 {
+        return Err(ParseError::Missing("moof").into());
+    }
+    Ok(out)
+}
+
+/// The per-`trun` map the variable-length clear needs: how samples are grouped and where the
+/// fields that describe their layout sit inside the segment.
+struct TrunPlan {
+    /// The run is the first one of its `traf`, so a missing `data_offset` cannot be inferred
+    /// from a previous run.
+    first_in_traf: bool,
+    count: usize,
+    /// Offset of the `data_offset` field, when the flags carry one.
+    data_offset_at: Option<usize>,
+    /// Offset of each `sample_size` field, in sample order; empty when the run has no 0x000200.
+    size_fields: Vec<usize>,
+}
+
+/// Clears one `moof`+`mdat` pair. `segment` must start at the `moof`.
+fn clear_fragment_video_variable(
+    segment: &[u8],
+    init: &InitSegment,
+    decrypt: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, ClearError> {
+    let top = children(segment);
+    let moof = top.first().filter(|b| &b.kind == b"moof").ok_or(ParseError::Missing("moof"))?;
+    let mdat_index = (1..top.len()).find(|&j| &top[j].kind == b"mdat").ok_or(ParseError::Missing("mdat after moof"))?;
+    let moof_end = moof.body_start + moof.body.len();
+    let mdat_start = top[mdat_index].start;
+    let mdat_header = top[mdat_index].body_start - mdat_start;
+
+    let fragment = crate::parse::parse_fragment(segment, init)?;
+    let runs = plan_truns(segment)?;
+    let planned: usize = runs.iter().map(|run| run.count).sum();
+    if planned != fragment.samples.len() {
+        return Err(ParseError::Truncated("trun").into());
+    }
+
+    // Decrypt every sample whole, in run order, while recording the clear length of each one.
+    let mut payload = Vec::with_capacity(fragment.samples.iter().map(|s| s.size as usize).sum());
+    let mut clear_sizes = Vec::with_capacity(fragment.samples.len());
+    for (index, sample) in fragment.samples.iter().enumerate() {
+        let end = sample.offset.checked_add(sample.size as usize).ok_or(ParseError::SampleOutOfRange { sample: index })?;
+        let encrypted = segment.get(sample.offset..end).ok_or(ParseError::SampleOutOfRange { sample: index })?;
+        let clear = decrypt(encrypted).map_err(ClearError::Decrypt)?;
+        let size = u32::try_from(clear.len()).map_err(|_| ClearError::UnsupportedVariableLayout { sample: index })?;
+        clear_sizes.push(size);
+        payload.extend_from_slice(&clear);
+    }
+    let layout_changed = fragment.samples.iter().zip(&clear_sizes).any(|(sample, &size)| sample.size != size);
+
+    // The moof keeps its length: only u32 fields inside it are rewritten.
+    let mut moof_out = segment[..moof_end].to_vec();
+    for at in encryption_box_kinds(segment) {
+        if let Some(kind) = moof_out.get_mut(at..at + 4) {
+            kind.copy_from_slice(b"free");
+        }
+    }
+    if layout_changed {
+        // The first clear byte of the new mdat, relative to the start of the moof (which is the
+        // start of `segment`). Any boxes the fragment carries between moof and mdat stay put.
+        let payload_at = mdat_start + mdat_header;
+        let mut cursor = 0usize;
+        let mut sample = 0usize;
+        for run in &runs {
+            let run_bytes: usize = clear_sizes[sample..sample + run.count].iter().map(|&size| size as usize).sum();
+            match run.data_offset_at {
+                Some(at) => {
+                    let offset = payload_at.checked_add(cursor).ok_or(ClearError::SegmentTooLarge)?;
+                    let offset = u32::try_from(offset).map_err(|_| ClearError::SegmentTooLarge)?;
+                    let field = moof_out.get_mut(at..at + 4).ok_or(ParseError::Truncated("trun"))?;
+                    field.copy_from_slice(&offset.to_be_bytes());
+                }
+                // A later run without an offset continues where the previous one ended, which
+                // is exactly where the rebuilt mdat puts it.
+                None if run.first_in_traf => return Err(ClearError::UnsupportedVariableLayout { sample }),
+                None => {}
+            }
+            for (index, at) in run.size_fields.iter().enumerate() {
+                let field = moof_out.get_mut(*at..*at + 4).ok_or(ParseError::Truncated("trun"))?;
+                field.copy_from_slice(&clear_sizes[sample + index].to_be_bytes());
+            }
+            // Runs without per-sample sizes fall back to the `tfhd`/`trex` default; there is no
+            // field to rewrite, so the layout can only stay valid if every length matched it.
+            if run.size_fields.len() != run.count {
+                for index in 0..run.count {
+                    if clear_sizes[sample + index] != fragment.samples[sample + index].size {
+                        return Err(ClearError::UnsupportedVariableLayout { sample: sample + index });
+                    }
+                }
+            }
+            cursor += run_bytes;
+            sample += run.count;
+        }
+    }
+
+    let mdat = build_mdat(mdat_header, &payload)?;
+    let mut out = Vec::with_capacity(moof_out.len() + (mdat_start - moof_end) + mdat.len());
+    out.extend_from_slice(&moof_out);
+    out.extend_from_slice(&segment[moof_end..mdat_start]);
+    out.extend_from_slice(&mdat);
+    Ok(out)
+}
+
+/// Walks the `moof`'s `traf`/`trun` boxes and records the sample layout in the same order
+/// [crate::parse::parse_fragment] yields samples: `traf` order, then `trun` order.
+fn plan_truns(segment: &[u8]) -> Result<Vec<TrunPlan>, ParseError> {
+    let moof = child(segment, b"moof").ok_or(ParseError::Missing("moof"))?;
+    let mut runs = Vec::new();
+    for traf in children(moof.body).into_iter().filter(|b| &b.kind == b"traf") {
+        let mut first_in_traf = true;
+        for trun in children(traf.body).into_iter().filter(|b| &b.kind == b"trun") {
+            let body = trun.body;
+            let flags = u32_at(body, 0).ok_or(ParseError::Truncated("trun"))? & 0x00FF_FFFF;
+            let count = u32_at(body, 4).ok_or(ParseError::Truncated("trun"))? as usize;
+            // trun body start, from the start of `segment`.
+            let body_at = moof.body_start + traf.body_start + trun.body_start;
+            let mut at = 8usize;
+            let mut data_offset_at = None;
+            if flags & 0x1 != 0 {
+                data_offset_at = Some(body_at + at);
+                at += 4;
+            }
+            if flags & 0x4 != 0 {
+                at += 4; // first_sample_flags: no sample follows it
+            }
+            let stride = [0x100u32, 0x200, 0x400, 0x800].iter().filter(|&&bit| flags & bit != 0).count() * 4;
+            let need = stride.checked_mul(count).and_then(|n| n.checked_add(at)).ok_or(ParseError::Truncated("trun"))?;
+            if need > body.len() {
+                return Err(ParseError::Truncated("trun"));
+            }
+            let mut size_fields = if flags & 0x200 != 0 { Vec::with_capacity(count) } else { Vec::new() };
+            let mut field_at = at;
+            for _ in 0..count {
+                if flags & 0x100 != 0 {
+                    field_at += 4; // duration
+                }
+                if flags & 0x200 != 0 {
+                    size_fields.push(body_at + field_at);
+                    field_at += 4;
+                }
+                if flags & 0x400 != 0 {
+                    field_at += 4; // sample_flags
+                }
+                if flags & 0x800 != 0 {
+                    field_at += 4; // composition time offset
+                }
+            }
+            runs.push(TrunPlan { first_in_traf, count, data_offset_at, size_fields });
+            first_in_traf = false;
+        }
+    }
+    Ok(runs)
+}
+
+/// Serialises the rebuilt `mdat`, keeping the input's 8- or 16-byte header shape.
+fn build_mdat(header: usize, payload: &[u8]) -> Result<Vec<u8>, ClearError> {
+    let mut out = Vec::with_capacity(header + payload.len());
+    if header == 16 {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&(payload.len() as u64 + 16).to_be_bytes());
+    } else {
+        let total = payload.len().checked_add(8).ok_or(ClearError::SegmentTooLarge)?;
+        let size = u32::try_from(total).map_err(|_| ClearError::SegmentTooLarge)?;
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+    }
+    out.extend_from_slice(payload);
     Ok(out)
 }
 
@@ -415,6 +693,254 @@ mod tests {
         let init = parse_init(&protected_init(1)).unwrap();
         let segment = protected_fragment(&[4, 4]);
         let result = clear_fragment(&segment, &init, |_| Err("bad key".to_string()));
+        assert!(matches!(result, Err(ClearError::Decrypt(message)) if message == "bad key"));
+    }
+
+    /// A synthetic protected video init: `encv` wrapping `avc1` with an `avcC` and a `tenc`.
+    fn protected_video_init() -> Vec<u8> {
+        let tenc = full(b"tenc", &[0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let sinf = boxed(b"sinf", &[boxed(b"frma", b"avc1"), full(b"schm", b"cbcs\0\x01\0\0"), boxed(b"schi", &tenc)].concat());
+        let mut fixed = vec![0u8; 78];
+        fixed[7] = 1; // data reference index
+        fixed[24..26].copy_from_slice(&640u16.to_be_bytes());
+        fixed[26..28].copy_from_slice(&360u16.to_be_bytes());
+        // A parameter-set blob; the clear path only carries it through.
+        let avcc = boxed(b"avcC", &[1, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x02, 0x67, 0x64, 0x01, 0x00, 0x02, 0x68, 0xEE]);
+        let entry = boxed(b"encv", &[fixed, avcc, sinf].concat());
+        let mut stsd = 1u32.to_be_bytes().to_vec();
+        stsd.extend(entry);
+        let stbl = boxed(b"stbl", &full(b"stsd", &stsd));
+        let mut mdhd = vec![0u8; 8];
+        mdhd.extend(600u32.to_be_bytes());
+        mdhd.extend([0u8; 8]);
+        let mdia = boxed(b"mdia", &[full(b"mdhd", &mdhd), boxed(b"minf", &stbl)].concat());
+        let trex = full(b"trex", &[&1u32.to_be_bytes()[..], &1u32.to_be_bytes(), &0u32.to_be_bytes(), &0u32.to_be_bytes(), &[0u8; 4]].concat());
+        let moov = boxed(b"moov", &[boxed(b"trak", &mdia), boxed(b"mvex", &trex)].concat());
+        [boxed(b"ftyp", b"iso5\0\0\0\0isom"), moov].concat()
+    }
+
+    /// One synthetic `moof`+`mdat`: one `traf`, one `trun` per entry of `runs`, every sample
+    /// carrying its duration and size. Like Apple's, only the first run carries a `data_offset`
+    /// unless `all_data_offsets` asks for one on every run.
+    struct VariableFragment {
+        bytes: Vec<u8>,
+        moof_len: usize,
+        old_payload: Vec<u8>,
+        /// Absolute offset of each run's `data_offset` field, in run order, for the runs that
+        /// carry one.
+        data_offsets: Vec<usize>,
+        /// Absolute offset of each `sample_size` field, in sample order.
+        size_fields: Vec<usize>,
+    }
+
+    fn variable_fragment(runs: &[&[u32]]) -> VariableFragment {
+        variable_fragment_full(runs, true, false)
+    }
+
+    fn variable_fragment_with(runs: &[&[u32]], first_data_offset: bool) -> VariableFragment {
+        variable_fragment_full(runs, first_data_offset, false)
+    }
+
+    fn variable_fragment_full(runs: &[&[u32]], first_data_offset: bool, all_data_offsets: bool) -> VariableFragment {
+        let all_sizes: Vec<u32> = runs.iter().flat_map(|run| run.iter().copied()).collect();
+        let old_payload: Vec<u8> = (0..all_sizes.iter().sum::<u32>() as usize).map(|i| (i * 37 + 11) as u8).collect();
+        let run_bytes: Vec<u32> = runs.iter().map(|run| run.iter().sum()).collect();
+        let has_offset: Vec<bool> = (0..runs.len()).map(|index| (index == 0 && first_data_offset) || all_data_offsets).collect();
+        let senc_body = {
+            let mut body = (all_sizes.len() as u32).to_be_bytes().to_vec();
+            for size in &all_sizes {
+                body.extend(1u16.to_be_bytes()); // one subsample
+                body.extend(0u16.to_be_bytes()); // clear bytes
+                body.extend(size.to_be_bytes()); // protected bytes
+            }
+            body
+        };
+        let build = |data_offsets: &[u32]| -> (Vec<u8>, Vec<usize>, Vec<usize>) {
+            let tfhd = boxed(b"tfhd", &[&[0u8, 2, 0, 0][..], &1u32.to_be_bytes()].concat());
+            let senc = boxed(b"senc", &[&[0u8, 0, 0, 2][..], &senc_body].concat());
+            let saiz = full(b"saiz", &[8, 0, 0, 0, all_sizes.len() as u8]);
+            let saio = full(b"saio", &[0, 0, 0, 1, 0, 0, 0, 0]);
+            let sbgp = full(b"sbgp", &[b"seig".as_slice(), &1u32.to_be_bytes(), &(all_sizes.len() as u32).to_be_bytes(), &1u32.to_be_bytes()].concat());
+            // First trun body byte, from the start of the segment: moof and traf headers, then
+            // the boxes that precede the truns.
+            let mut trun_at = 8 + 8 + tfhd.len() + senc.len() + saiz.len() + saio.len() + sbgp.len();
+            let mut truns = Vec::new();
+            let mut data_offset_fields = Vec::new();
+            let mut size_fields = Vec::new();
+            for (index, sizes) in runs.iter().enumerate() {
+                let flags: u32 = 0x0300 | u32::from(has_offset[index]);
+                let mut body = vec![0u8];
+                body.extend_from_slice(&flags.to_be_bytes()[1..]);
+                body.extend((sizes.len() as u32).to_be_bytes());
+                let body_at = trun_at + 8;
+                if has_offset[index] {
+                    data_offset_fields.push(body_at + 8);
+                    body.extend(data_offsets[index].to_be_bytes());
+                }
+                let fields_at = body_at + 8 + if has_offset[index] { 4 } else { 0 };
+                for (sample, &size) in sizes.iter().enumerate() {
+                    size_fields.push(fields_at + 4 + 8 * sample);
+                    body.extend(1000u32.to_be_bytes()); // duration
+                    body.extend(size.to_be_bytes());
+                }
+                let trun = boxed(b"trun", &body);
+                trun_at += trun.len();
+                truns.push(trun);
+            }
+            (boxed(b"moof", &boxed(b"traf", &[tfhd, senc, saiz, saio, sbgp, truns.concat()].concat())), data_offset_fields, size_fields)
+        };
+        let placeholder: Vec<u32> = (0..runs.len()).map(|_| 0).collect();
+        let moof_len = build(&placeholder).0.len();
+        let mut cursor = 0u32;
+        let old_offsets: Vec<u32> = (0..runs.len())
+            .map(|index| {
+                let value = if has_offset[index] { moof_len as u32 + 8 + cursor } else { 0 };
+                cursor += run_bytes[index];
+                value
+            })
+            .collect();
+        let (moof, data_offsets, size_fields) = build(&old_offsets);
+        let mdat = boxed(b"mdat", &old_payload);
+        VariableFragment { bytes: [moof, mdat].concat(), moof_len, old_payload, data_offsets, size_fields }
+    }
+
+    /// KD stand-in: the clear sample is 1 byte longer for 10, 2 shorter for 20, and different
+    /// again for 30/40, with contents derived from the input so a shifted sample is detectable.
+    fn varying_decrypt(buf: &[u8]) -> Result<Vec<u8>, String> {
+        let clear_len = match buf.len() {
+            10 => 11,
+            20 => 18,
+            30 => 32,
+            40 => 38,
+            n => return Err(format!("unexpected sample of {n} bytes")),
+        };
+        Ok((0..clear_len).map(|i| buf[i % buf.len()] ^ 0x5A).collect())
+    }
+
+    fn expected_clear_payload(old_payload: &[u8], old_sizes: &[u32], clear_sizes: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        for (&old_size, &clear_size) in old_sizes.iter().zip(clear_sizes) {
+            let sample = &old_payload[at..at + old_size as usize];
+            out.extend((0..clear_size as usize).map(|i| sample[i % sample.len()] ^ 0x5A));
+            at += old_size as usize;
+        }
+        out
+    }
+
+    fn assert_encryption_boxes_blank(segment: &[u8], clear: &[u8]) {
+        let boxes = encryption_box_kinds(segment);
+        assert_eq!(boxes.len(), 4, "senc, saiz, saio and sbgp(seig) are all blanked");
+        for at in boxes {
+            assert!(
+                matches!(&segment[at..at + 4], b"senc" | b"saiz" | b"saio" | b"sbgp"),
+                "unexpected box at {at}: {:?}",
+                &segment[at..at + 4]
+            );
+            assert_eq!(&clear[at..at + 4], b"free");
+        }
+    }
+
+    #[test]
+    fn variable_video_clear_rebuilds_mdat_and_repairs_run_offsets() {
+        let init = parse_init(&protected_video_init()).unwrap();
+        assert!(init.video);
+        let fragment = variable_fragment(&[&[10, 20], &[30, 40]]);
+        let clear_sizes = [11u32, 18, 32, 38];
+        let clear = clear_segment_video_variable(&fragment.bytes, &init, &mut varying_decrypt).unwrap();
+
+        // The moof kept its length; only the mdat grew by the sum of the deltas (+1-2+2-2 = -1).
+        assert_eq!(clear.len(), fragment.bytes.len() - 1);
+        assert_eq!(clear.len() - fragment.moof_len - 8, clear_sizes.iter().sum::<u32>() as usize);
+        // Both runs point into the rebuilt payload, one after the other, in sample order.
+        let parsed = parse_fragment(&clear, &init).unwrap();
+        assert_eq!(parsed.samples.len(), 4);
+        let mut at = fragment.moof_len + 8;
+        for (sample, &size) in parsed.samples.iter().zip(&clear_sizes) {
+            assert_eq!((sample.offset, sample.size, sample.duration), (at, size, 1000));
+            at += size as usize;
+        }
+        // The payload is the concatenation of the clear samples, in run order.
+        let expected = expected_clear_payload(&fragment.old_payload, &[10, 20, 30, 40], &clear_sizes);
+        assert_eq!(&clear[fragment.moof_len + 8..], &expected[..]);
+        assert_encryption_boxes_blank(&fragment.bytes, &clear);
+    }
+
+    #[test]
+    fn variable_video_clear_rewrites_every_trun_data_offset() {
+        let init = parse_init(&protected_video_init()).unwrap();
+        // Both runs carry a `data_offset`; the second run's cursor moves when the first shrinks.
+        let fragment = variable_fragment_full(&[&[10, 20], &[30, 40]], true, true);
+        let clear = clear_segment_video_variable(&fragment.bytes, &init, &mut varying_decrypt).unwrap();
+        let read = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+
+        // Old first run: 30 protected bytes; new one: 29 clear bytes.
+        assert_eq!(read(&fragment.bytes, fragment.data_offsets[0]), (fragment.moof_len + 8) as u32);
+        assert_eq!(read(&fragment.bytes, fragment.data_offsets[1]), (fragment.moof_len + 8 + 30) as u32);
+        assert_eq!(read(&clear, fragment.data_offsets[0]), (fragment.moof_len + 8) as u32);
+        assert_eq!(read(&clear, fragment.data_offsets[1]), (fragment.moof_len + 8 + 29) as u32);
+
+        // Every `sample_size` field now carries the clear length.
+        let clear_sizes = [11u32, 18, 32, 38];
+        for (&at, &size) in fragment.size_fields.iter().zip(&clear_sizes) {
+            assert_eq!(read(&clear, at), size);
+        }
+        // The parser resolves the same layout from the patched fields.
+        let parsed = parse_fragment(&clear, &init).unwrap();
+        let offsets: Vec<usize> = parsed.samples.iter().map(|sample| sample.offset).collect();
+        assert_eq!(
+            offsets,
+            vec![fragment.moof_len + 8, fragment.moof_len + 8 + 11, fragment.moof_len + 8 + 29, fragment.moof_len + 8 + 29 + 32]
+        );
+    }
+
+    #[test]
+    fn variable_video_clear_keeps_later_moof_offsets_relative_to_its_own_moof() {
+        let init = parse_init(&protected_video_init()).unwrap();
+        let fragment = variable_fragment(&[&[10, 20], &[30, 40]]);
+        let styp = boxed(b"styp", b"msdh\0\0\0\0");
+        let clear_one = clear_segment_video_variable(&fragment.bytes, &init, &mut varying_decrypt).unwrap();
+        // The first pair shrinks by one byte, so the second pair starts one byte earlier.
+        let segment = [styp.clone(), fragment.bytes.clone(), fragment.bytes.clone()].concat();
+        let clear = clear_segment_video_variable(&segment, &init, &mut varying_decrypt).unwrap();
+        assert_eq!(clear, [styp, clear_one.clone(), clear_one.clone()].concat());
+        assert_eq!(clear.len(), segment.len() - 2);
+        // The second moof's offsets still resolve inside its own (shifted) pair.
+        let second = styp_len(&clear) + clear_one.len();
+        let parsed = parse_fragment(&clear[second..], &init).unwrap();
+        assert_eq!(parsed.samples[0].offset, fragment.moof_len + 8);
+    }
+
+    fn styp_len(clear: &[u8]) -> usize {
+        u32::from_be_bytes(clear[..4].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn variable_video_clear_accepts_unchanged_sample_lengths() {
+        let init = parse_init(&protected_video_init()).unwrap();
+        let fragment = variable_fragment(&[&[10, 20], &[30, 40]]);
+        let expected = clear_segment_video(&fragment.bytes, &init, |buf| {
+            buf.iter_mut().for_each(|b| *b ^= 0x5A);
+            Ok(())
+        })
+        .unwrap();
+        let clear = clear_segment_video_variable(&fragment.bytes, &init, &mut |buf: &[u8]| {
+            Ok(buf.iter().map(|b| b ^ 0x5A).collect())
+        })
+        .unwrap();
+        assert_eq!(clear, expected);
+    }
+
+    #[test]
+    fn variable_video_clear_rejects_a_layout_it_cannot_describe() {
+        let init = parse_init(&protected_video_init()).unwrap();
+        // No `data_offset` on the first run: with a shifted payload there is nowhere to point it.
+        let fragment = variable_fragment_with(&[&[10, 20], &[30, 40]], false);
+        let result = clear_segment_video_variable(&fragment.bytes, &init, &mut varying_decrypt);
+        assert!(matches!(result, Err(ClearError::UnsupportedVariableLayout { sample: 0 })));
+        // A decryptor failure comes back with its message, before any layout work.
+        let fragment = variable_fragment(&[&[10, 20], &[30, 40]]);
+        let result = clear_segment_video_variable(&fragment.bytes, &init, &mut |_: &[u8]| Err("bad key".to_string()));
         assert!(matches!(result, Err(ClearError::Decrypt(message)) if message == "bad key"));
     }
 

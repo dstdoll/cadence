@@ -230,6 +230,16 @@ fun AlbumScreen(id: String, selectSongId: String? = null) {
         val at = tracks.indexOfFirst { it.id == selectSongId }
         if (at >= 0) albumListState.animateScrollToItem(at + 2)
     }
+    val albumVideos by produceState<List<app.cadence.backend.model.MusicVideo>>(emptyList(), id, album.title, artist?.name, tracks.size) {
+        value = c.videos.albumVideos(
+            albumTitle = album.title,
+            artistName = artist?.name.orEmpty(),
+            albumId = id,
+            trackTitles = tracks.map { it.track.title },
+            limit = 12,
+        ).videos
+    }
+
     ListScaffold(
         listState = albumListState,
         title = album.title, showBack = true, showSettings = false, largeTitle = false,
@@ -298,6 +308,10 @@ fun AlbumScreen(id: String, selectSongId: String? = null) {
         item(key = "play") { PlayShuffleRow(tracks, album.title) }
         itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
             TrackRow(t, onClick = { c.player.play(tracks, i, contextTitle = album.title) }, leadingNumber = t.track.number, selected = t.id == selectSongId)
+        }
+        if (albumVideos.isNotEmpty()) {
+            item(key = "videos-h") { app.cadence.feature.video.VideoShelfHeader(stringResource(R.string.video_music_videos)) }
+            item(key = "videos") { app.cadence.feature.video.VideoRow(albumVideos) { app.cadence.feature.video.openMusicVideo(ctx, it) } }
         }
         item(key = "footer") {
             // Album footer, the way a store labels a release: release date, runtime, then the
@@ -369,8 +383,14 @@ fun ArtistScreen(id: String) {
         }
     }
 
+    val artistVideos by produceState<List<app.cadence.backend.model.MusicVideo>>(emptyList(), id, artist.name) {
+        value = c.videos.artistVideos(id, artist.name, limit = 16).videos
+    }
+    val artistCtx = androidx.compose.ui.platform.LocalContext.current
+
     val artistMeta = "${plural(albumsAll.size, "album")} · ${plural(songs.size, "song")}"
     val artistSubtitle = stringResource(R.string.detail_subtitle_artist)
+
     ListScaffold(
         title = artist.name, showBack = true, showSettings = false, largeTitle = false,
         actions = {
@@ -437,6 +457,16 @@ fun ArtistScreen(id: String) {
         if (singles.isNotEmpty()) {
             item(key = "singles-h") { SectionHeader(stringResource(R.string.detail_singles_eps)) }
             item(key = "singles") { TileRow(singles, { it.id }) { a -> AlbumTile(a, "${a.year}") { nav.album(a.id) } } }
+        }
+        if (artistVideos.isNotEmpty()) {
+            item(key = "videos-h") {
+                app.cadence.feature.video.VideoShelfHeader(stringResource(R.string.video_music_videos)) {
+                    nav.videos("artist", id, artist.name)
+                }
+            }
+            item(key = "videos") {
+                app.cadence.feature.video.VideoRow(artistVideos) { app.cadence.feature.video.openMusicVideo(artistCtx, it) }
+            }
         }
         if (featured.isNotEmpty()) {
             item(key = "featured-h") { SectionHeader(stringResource(R.string.detail_featured_playlists)) }

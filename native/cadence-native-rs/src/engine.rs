@@ -73,6 +73,15 @@ pub fn kd(adam_id: &str, key_uri: &str) -> *mut c_void {
     if scope.threw() { std::ptr::null_mut() } else { ctx }
 }
 
+pub fn kd_video(adam_id: &str, key_uri: &str) -> *mut c_void {
+    if !READY.load(Ordering::Acquire) {
+        return std::ptr::null_mut();
+    }
+    let scope = Scope::named("kd_video", &format!("adam={} key={}", adam_id.trim(), key_uri.rsplit('/').next().unwrap_or("")));
+    let ctx = core::kd_video(adam_id, key_uri);
+    if scope.threw() { std::ptr::null_mut() } else { ctx }
+}
+
 /// Set the Apple ID sign-in credentials the StoreServices credential handler will use. Call before
 /// [login] on a fresh device (no account yet in `mpl_db`).
 pub fn set_credentials(user: &str, pass: &str) {

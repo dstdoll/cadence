@@ -1040,12 +1040,21 @@ pub fn kd(adam_id: &str, key_uri: &str) -> *mut c_void {
     nlog(&format!("kd: adam={adam_id}"));
     let adam = CString::new(adam_id).unwrap_or_default();
     let uri = CString::new(key_uri).unwrap_or_default();
-    let kd = unsafe { get_kd_context(adam.as_ptr(), uri.as_ptr()) };
+    let kd = unsafe { get_kd_context_type(adam.as_ptr(), uri.as_ptr(), 0) };
     nlog(&format!("kd: result={kd:?}"));
     kd
 }
 
-unsafe fn get_kd_context(adam: *const c_char, uri: *const c_char) -> *mut c_void {
+pub fn kd_video(adam_id: &str, key_uri: &str) -> *mut c_void {
+    nlog(&format!("kd_video: adam={adam_id}"));
+    let adam = CString::new(adam_id).unwrap_or_default();
+    let uri = CString::new(key_uri).unwrap_or_default();
+    let kd = unsafe { get_kd_context_type(adam.as_ptr(), uri.as_ptr(), 1) };
+    nlog(&format!("kd_video: result={kd:?}"));
+    kd
+}
+
+unsafe fn get_kd_context_type(adam: *const c_char, uri: *const c_char, track_type: c_int) -> *mut c_void {
     let adam_cstr = CStr::from_ptr(adam);
     let is_preshare = adam_cstr.to_bytes() == b"0";
     if is_preshare {
@@ -1088,7 +1097,7 @@ unsafe fn get_kd_context(adam: *const c_char, uri: *const c_char) -> *mut c_void
     }
     let persist_obj = (*(persist as *mut SharedPtr)).obj;
 
-    let pctx = bridges::cadence_decrypt_context(fh, persist_obj);
+    let pctx = bridges::cadence_decrypt_context_type(fh, persist_obj, track_type);
     if pctx.is_null() || (*(pctx as *mut SharedPtr)).obj.is_null() {
         return ptr::null_mut();
     }

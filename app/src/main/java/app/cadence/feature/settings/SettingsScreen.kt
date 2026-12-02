@@ -237,7 +237,7 @@ private fun SettingsRoot(onOpen: (SettingsPage) -> Unit) {
             ) { onOpen(SettingsPage.Lyrics) }
         }
         item(key = "downloads") {
-            val custom = listOfNotNull(s.albumTreeUri, s.playlistTreeUri, s.singleTreeUri).size
+            val custom = listOfNotNull(s.albumTreeUri, s.playlistTreeUri, s.singleTreeUri, s.videoTreeUri).size
             SettingsNavCard(
                 icon = Icons.Rounded.Download,
                 title = stringResource(R.string.set_page_downloads),

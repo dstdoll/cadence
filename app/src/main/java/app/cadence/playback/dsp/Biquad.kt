@@ -123,5 +123,47 @@ class Biquad internal constructor(
             val a2 = (a + 1) - (a - 1) * cosW0 - twoSqrtAAlpha
             return Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
         }
+
+        /** RBJ cookbook 2nd-order **low-pass** filter at [freq] Hz with resonance [q]. */
+        fun lowPass(sampleRate: Int, freq: Double, q: Double = 0.707): Biquad {
+            val w0 = 2.0 * PI * freq / sampleRate
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q.coerceAtLeast(1e-4))
+            val b1 = 1.0 - cosW0
+            val b0 = b1 * 0.5
+            val b2 = b0
+            val a0 = 1.0 + alpha
+            val a1 = -2.0 * cosW0
+            val a2 = 1.0 - alpha
+            return Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
+        /** RBJ cookbook 2nd-order **high-pass** filter at [freq] Hz with resonance [q]. */
+        fun highPass(sampleRate: Int, freq: Double, q: Double = 0.707): Biquad {
+            val w0 = 2.0 * PI * freq / sampleRate
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q.coerceAtLeast(1e-4))
+            val b0 = (1.0 + cosW0) * 0.5
+            val b1 = -(1.0 + cosW0)
+            val b2 = b0
+            val a0 = 1.0 + alpha
+            val a1 = -2.0 * cosW0
+            val a2 = 1.0 - alpha
+            return Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
+        /** RBJ cookbook 2nd-order **band-pass** (constant 0 dB peak gain) at [freq] Hz with [q]. */
+        fun bandPass(sampleRate: Int, freq: Double, q: Double = 1.0): Biquad {
+            val w0 = 2.0 * PI * freq / sampleRate
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q.coerceAtLeast(1e-4))
+            val b0 = alpha
+            val b1 = 0.0
+            val b2 = -alpha
+            val a0 = 1.0 + alpha
+            val a1 = -2.0 * cosW0
+            val a2 = 1.0 - alpha
+            return Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
     }
 }

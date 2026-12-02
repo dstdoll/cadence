@@ -19,6 +19,7 @@ native/*/target/
 .shots/
 
 # Developer tooling and notes stay on the machine they were made on
+.gemini/
 tools/
 docs/
 graphify-out/

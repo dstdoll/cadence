@@ -8,7 +8,8 @@ pub enum ParseError {
     Missing(&'static str),
     /// A box is shorter than its own fields.
     Truncated(&'static str),
-    /// The sample entry is not ALAC, AAC, E-AC-3 or AC-3 (clear, or protected `enca` wrapping one of them).
+    /// The sample entry is not ALAC, AAC, E-AC-3, AC-3 or a video entry (clear, or protected
+    /// `enca`/`encv` wrapping one of them).
     UnsupportedCodec([u8; 4]),
     /// `tfhd` gives an absolute base offset, which cannot be resolved inside one segment.
     AbsoluteBaseOffset,
@@ -41,6 +42,9 @@ pub struct InitSegment {
     pub default_sample_size: u32,
     /// `tenc` per-sample IV size: how many bytes precede each `senc` entry's subsample table.
     pub per_sample_iv_size: u8,
+    /// The track is video (`encv`/`hvc1`/`hev1`/`avc1`/`avc3`): its samples need the video KD
+    /// path, not the audio one.
+    pub video: bool,
 }
 
 /// One sample of a fragment. `offset` is from the start of the segment slice (the `moof`).
@@ -74,15 +78,25 @@ pub fn parse_init(data: &[u8]) -> Result<InitSegment, ParseError> {
         .into_iter()
         .next()
         .ok_or(ParseError::Missing("stsd entry"))?;
-    // AudioSampleEntry: 6 reserved, data-ref index, 8 reserved, channels, sample size, 4, rate.
-    let fixed = entry.body.get(..28).ok_or(ParseError::Truncated("audio sample entry"))?;
-    let extensions = &entry.body[28..];
+    let is_protected_video = &entry.kind == b"encv";
+    let is_clear_video = matches!(&entry.kind, b"hvc1" | b"hev1" | b"avc1" | b"avc3");
+    let video = is_protected_video || is_clear_video;
+    // AudioSampleEntry is 28 bytes; VisualSampleEntry is 78 (6 reserved, data-ref, 16
+    // pre_defined/reserved, width, height, resolution, 4 reserved, frame count, 32-byte
+    // compressor name, depth, pre_defined). The child boxes follow those fixed fields.
+    let fixed_len = if video { 78 } else { 28 };
+    let fixed = entry.body.get(..fixed_len).ok_or(ParseError::Truncated(if video { "visual sample entry" } else { "audio sample entry" }))?;
+    let extensions = &entry.body[fixed_len..];
     let mut codec = entry.kind;
-    if &entry.kind == b"enca" {
+    if &entry.kind == b"enca" || is_protected_video {
         let format = descend(extensions, &[b"sinf", b"frma"]).ok_or(ParseError::Missing("sinf/frma"))?;
         codec.copy_from_slice(format.get(..4).ok_or(ParseError::Truncated("frma"))?);
     }
-    let (cookie, channels, sample_rate, bit_depth) = match &codec {
+    let (cookie, channels, sample_rate, bit_depth) = if video {
+        let config = child(extensions, b"hvcC").or_else(|| child(extensions, b"avcC"))
+            .ok_or(ParseError::Missing("hvcC/avcC"))?;
+        (config.body.to_vec(), 0, 0, 8)
+    } else { match &codec {
         b"alac" => {
             let config = child(extensions, b"alac").ok_or(ParseError::Missing("alac config"))?.body;
             let cookie = config.get(4..28).ok_or(ParseError::Truncated("alac config"))?.to_vec();
@@ -113,7 +127,7 @@ pub fn parse_init(data: &[u8]) -> Result<InitSegment, ParseError> {
             (config.to_vec(), channels, rate, 16)
         }
         _ => return Err(ParseError::UnsupportedCodec(codec)),
-    };
+    } };
 
     let per_sample_iv_size = descend(extensions, &[b"sinf", b"schi", b"tenc"])
         .and_then(|tenc| tenc.get(7).copied())
@@ -138,6 +152,7 @@ pub fn parse_init(data: &[u8]) -> Result<InitSegment, ParseError> {
         default_sample_duration,
         default_sample_size,
         per_sample_iv_size,
+        video,
     })
 }
 

@@ -33,7 +33,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -111,24 +113,55 @@ fun EqualizerScreen() {
         item(key = "bands-h") {
             Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionHeader(stringResource(R.string.set_bands)) }
-                TextButton(onClick = { edit { it.copy(bands = EqConfig.defaultBands, preampDb = 0f) } }) { Text(stringResource(R.string.set_reset)) }
+                TextButton(onClick = {
+                    edit {
+                        it.copy(
+                            bands = EqConfig.defaultBands,
+                            parametricBands = EqConfig.defaultParametricBands,
+                            preampDb = 0f,
+                            presetId = "flat",
+                        )
+                    }
+                }) { Text(stringResource(R.string.set_reset)) }
+            }
+        }
+
+        item(key = "band-count") {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.peq_band_count), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                EqConfig.SUPPORTED_BAND_COUNTS.forEach { count ->
+                    FilterChip(
+                        selected = eq.bandCount == count,
+                        onClick = { edit { cfg -> cfg.copy(bandCount = count) } },
+                        label = { Text("$count") },
+                    )
+                }
             }
         }
 
         item(key = "bands") {
+            val fullBands = remember(eq.bands) {
+                if (eq.bands.size == 24) eq.bands else app.cadence.state.settings.PlaybackEqPresets.resizeGraphicBands(eq.bands, 24)
+            }
+            val visible = remember(eq.bandCount) { EqConfig.visibleIndicesFor(eq.bandCount) }
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                eq.bands.forEachIndexed { i, band ->
-                    val state = remember(i) { SliderState(band.gainDb, 0, -RANGE_DB..RANGE_DB) }
+                visible.forEach { bandIdx ->
+                    val band = fullBands[bandIdx]
+                    val state = remember(bandIdx) { SliderState(band.gainDb, 0, -RANGE_DB..RANGE_DB) }
                     LaunchedEffect(band.gainDb) { if (!state.isDragging) state.value = band.gainDb }
                     val onChange: (Float) -> Unit = { v ->
                         state.value = v
                         edit { cfg ->
-                            val bands = cfg.bands.toMutableList()
-                            bands[i] = bands[i].copy(gainDb = v)
-                            cfg.copy(bands = bands, enabled = true)
+                            val next = (if (cfg.bands.size == 24) cfg.bands else app.cadence.state.settings.PlaybackEqPresets.resizeGraphicBands(cfg.bands, 24)).toMutableList()
+                            next[bandIdx] = next[bandIdx].copy(gainDb = v)
+                            cfg.copy(bands = next, enabled = true, presetId = null)
                         }
                     }
                     Column(Modifier.width(60.dp), horizontalAlignment = Alignment.CenterHorizontally) {

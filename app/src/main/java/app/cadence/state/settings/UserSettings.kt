@@ -22,6 +22,12 @@ enum class WaveStyle(@StringRes val labelRes: Int) {
 enum class AlbumDateStyle(@StringRes val labelRes: Int) {
     FullDate(R.string.set_date_full), YearOnly(R.string.set_date_year), None(R.string.set_none),
 }
+enum class VideoSubtitleMode(@StringRes val labelRes: Int) {
+    Off(R.string.set_video_sub_off),
+    Embedded(R.string.set_video_sub_embedded),
+    External(R.string.set_video_sub_external),
+    Both(R.string.set_video_sub_both),
+}
 enum class UpdateChannel(@StringRes val labelRes: Int) {
     Release(R.string.set_update_channel_release), Dev(R.string.set_update_channel_dev),
 }
@@ -33,6 +39,8 @@ data class UserSettings(
     val customSeed: Long = 0xFF6750A4,
     val darkMode: DarkMode = DarkMode.System,
     val pureBlack: Boolean = false,
+    val glassStyle: Boolean = true,
+    val videoAmbientMode: Boolean = true,
     val contrast: ContrastLevel = ContrastLevel.Standard,
     val grayscaleArtwork: Boolean = false,
     val reduceMotion: Boolean = false,
@@ -45,6 +53,7 @@ data class UserSettings(
     val albumTreeUri: String? = null,
     val playlistTreeUri: String? = null,
     val singleTreeUri: String? = null,
+    val videoTreeUri: String? = null,
     /** Folder + file templates. Tokens: {artist} {album} {albumartist} {title}
      *  {track}{track:02d} {disc}{disc:02d} {year} {date} {genre} {playlist}. */
     val albumFolderTemplate: String = "{artist}/{album}",
@@ -68,6 +77,8 @@ data class UserSettings(
     val embedLyrics: Boolean = true,
     val saveLyricsFile: Boolean = false,
     val lyricsFormat: String = "lrc",
+    val videoSubtitleMode: VideoSubtitleMode = VideoSubtitleMode.Both,
+    val videoSubtitleFormat: String = "srt",
     val dropEpSingleSuffix: Boolean = false,
     val checkAlacOnDownload: Boolean = true,
 
@@ -97,6 +108,8 @@ data class UserSettings(
     val dspChannel: ChannelConfig = ChannelConfig(),
     /** Dither for the 16-bit output path (the last stage, before quantization). */
     val dspDither: DitherConfig = DitherConfig(),
+    /** Real-time playback EQ & effects (separate from Settings EQ/AutoEQ calibration). */
+    val playbackEffects: PlaybackEffectsConfig = PlaybackEffectsConfig(),
     /** Seconds of the next song decrypted ahead of time; 0 = off, -1 = the whole song. */
     val streamPreloadNextSec: Int = 30,
     /** Seconds of the previous song kept ready so "back" starts at once; 0 = off. */
@@ -117,6 +130,10 @@ data class UserSettings(
     val streamCodec: String = "alac",
     /** Dolby Atmos for playback: "off", "spatial" (binaural AAC for headphones) or "atmos" (E-AC-3 JOC). */
     val streamAtmos: String = "off",
+    /** Video HDR mode: "auto" (follow display), "on" (prefer HDR), or "off" (SDR only). */
+    val videoHdr: String = "auto",
+    /** Video quality cap: "auto", "max", "1080", or "720". */
+    val videoQuality: String = "auto",
     val downloadCodec: String = "alac",
     /**
      * Whether a download asks which quality to use ("ask", the default) or just uses [downloadQuality] ("default").
@@ -144,6 +161,7 @@ data class UserSettings(
     val resumeOnLaunch: Boolean = true,
     // Feel
     val haptics: Boolean = true,
+    val permissionsOnboarded: Boolean = false,
     // Updates
     val updateChannel: UpdateChannel = UpdateChannel.Release,
     val autoCheckUpdates: Boolean = true,
@@ -160,7 +178,11 @@ enum class RgMode { Track, Album }
  * the quantization noise up out of the most audible band.
  */
 enum class DitherType(@StringRes val labelRes: Int) {
-    None(R.string.set_none), Rectangular(R.string.set_dither_rect), Triangular(R.string.set_dither_tri), Shaped(R.string.set_dither_shaped),
+    None(R.string.set_none),
+    Rectangular(R.string.set_dither_rect),
+    Triangular(R.string.set_dither_tri),
+    Shaped(R.string.set_dither_shaped),
+    Shaped2(R.string.set_dither_shaped2),
 }
 
 /**
@@ -244,21 +266,138 @@ data class HeadphoneProfile(
     }
 }
 
-/** The custom DSP equalizer configuration, persisted with [UserSettings]. */
+/**
+ * The custom DSP equalizer configuration, persisted with [UserSettings] and shared between
+ * Settings → Equalizer and Now Playing → EQ so both stay synchronized in real time.
+ */
 @Serializable
 data class EqConfig(
     val enabled: Boolean = false,
-    /** Output trim applied before the bands, to claw back headroom after boosts (dB). */
+    /** Output trim applied before the bands (dB). */
     val preampDb: Float = 0f,
+    /** UI granularity (8, 12, 16, or 24 visible sliders); [bands] keeps full 24-band detail. */
+    val bandCount: Int = 8,
     val bands: List<EqBandSetting> = defaultBands,
+    val parametricBands: List<EqBandSetting> = emptyList(),
+    val presetId: String? = "flat",
     /** Lowers the level by the largest boost of the equalizer, tone and width, so they cannot clip. */
     val autoHeadroom: Boolean = true,
     /** A loaded AutoEQ headphone correction, or null. */
     val headphone: HeadphoneProfile? = null,
 ) {
     companion object {
-        /** A standard 10-band graphic layout (ISO octave centres), all flat. */
+        val SUPPORTED_BAND_COUNTS = listOf(8, 12, 16, 24)
+        val FREQUENCIES_24 = listOf(
+            20, 25, 31, 40, 50, 63, 80, 100, 125, 160, 200, 250,
+            315, 400, 500, 630, 800, 1000, 1600, 2500, 4000, 6300, 10000, 16000,
+        )
+
+        /** Indices into [FREQUENCIES_24] shown for each UI slider count without altering the 24-band curve. */
+        fun visibleIndicesFor(count: Int): List<Int> = when (count) {
+            8 -> listOf(2, 5, 7, 11, 15, 17, 20, 23)
+            12 -> listOf(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23)
+            16 -> listOf(0, 2, 4, 5, 7, 8, 10, 11, 13, 15, 17, 18, 19, 20, 21, 23)
+            else -> FREQUENCIES_24.indices.toList()
+        }
+
+        val defaultParametricBands: List<EqBandSetting> = listOf(
+            EqBandSetting(freq = 85, gainDb = 0f, q = 0.707f, type = EqFilterType.LowShelf),
+            EqBandSetting(freq = 1000, gainDb = 0f, q = 1.1f, type = EqFilterType.Peaking),
+            EqBandSetting(freq = 10000, gainDb = 0f, q = 0.707f, type = EqFilterType.HighShelf),
+        )
+
+        fun graphicBandsFor(count: Int = 24): List<EqBandSetting> {
+            val q = when (count) {
+                8 -> 1.1f
+                12 -> 1.4f
+                16 -> 1.8f
+                else -> 2.4f
+            }
+            val freqs = if (count == 24) FREQUENCIES_24 else visibleIndicesFor(count).map { FREQUENCIES_24[it] }
+            return freqs.map { EqBandSetting(freq = it, gainDb = 0f, q = q, type = EqFilterType.Peaking) }
+        }
+
+        /** Legacy 10-band graphic layout (kept as default for backwards compatibility with saved configs/tests). */
         val defaultBands: List<EqBandSetting> =
             listOf(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000).map { EqBandSetting(it) }
+
+        /** Full 24-band 1/3-octave graphic layout, all flat. */
+        val defaultBands24: List<EqBandSetting> = graphicBandsFor(24)
     }
+}
+
+/** Interlude/YAVSRG-style playback rate and pitch configuration, persisted in [UserSettings]. */
+@Serializable
+data class PlaybackSpeedConfig(
+    val enabled: Boolean = false,
+    val speed: Float = 1f,
+    val pitch: Float = 1f,
+    /** When true, pitch scales with [speed] for artifact-free varispeed; when false, pitch stays independent. */
+    val linkPitchToSpeed: Boolean = true,
+) {
+    val clampedSpeed: Float get() = speed.coerceIn(MIN_RATE, MAX_RATE)
+    val effectivePitch: Float get() = (if (linkPitchToSpeed) clampedSpeed else pitch).coerceIn(MIN_RATE, MAX_RATE)
+    val isActive: Boolean get() = enabled && (clampedSpeed != 1f || effectivePitch != 1f)
+
+    companion object {
+        const val MIN_RATE = 0.5f
+        const val MAX_RATE = 2.0f
+    }
+}
+
+/** Stereo algorithmic reverb configuration, persisted in [UserSettings]. */
+@Serializable
+data class ReverbConfig(
+    val enabled: Boolean = false,
+    val mix: Float = 0.25f,
+    val roomSize: Float = 0.55f,
+    val damping: Float = 0.45f,
+    val preDelayMs: Float = 15f,
+)
+
+/** Stereo / ping-pong echo delay configuration, persisted in [UserSettings]. */
+@Serializable
+data class EchoConfig(
+    val enabled: Boolean = false,
+    val delayMs: Float = 280f,
+    val feedback: Float = 0.35f,
+    val mix: Float = 0.25f,
+    val pingPong: Boolean = false,
+)
+
+/** Filter shape for the real-time FX resonant filter. */
+@Serializable
+enum class FilterMode { LowPass, HighPass, BandPass }
+
+/** Resonant biquad filter FX configuration, persisted in [UserSettings]. */
+@Serializable
+data class FilterConfig(
+    val enabled: Boolean = false,
+    val mode: FilterMode = FilterMode.LowPass,
+    val cutoffHz: Float = 1800f,
+    val resonanceQ: Float = 0.707f,
+)
+
+/** Smooth track-edge fade-in / fade-out FX configuration, persisted in [UserSettings]. */
+@Serializable
+data class FadeConfig(
+    val enabled: Boolean = false,
+    val fadeInSec: Float = 0.5f,
+    val fadeOutSec: Float = 1.5f,
+)
+
+/**
+ * Live in-player audio FX (speed/pitch, filter, reverb, echo, fade), persisted in [UserSettings].
+ * Equalizer state lives in [UserSettings.dspEq] so Settings and Now Playing stay synchronized.
+ */
+@Serializable
+data class PlaybackEffectsConfig(
+    val speed: PlaybackSpeedConfig = PlaybackSpeedConfig(),
+    val filter: FilterConfig = FilterConfig(),
+    val reverb: ReverbConfig = ReverbConfig(),
+    val echo: EchoConfig = EchoConfig(),
+    val fade: FadeConfig = FadeConfig(),
+) {
+    val isActive: Boolean
+        get() = speed.isActive || filter.enabled || reverb.enabled || echo.enabled || fade.enabled
 }

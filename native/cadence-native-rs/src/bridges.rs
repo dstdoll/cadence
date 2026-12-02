@@ -68,10 +68,18 @@ pub unsafe extern "C" fn cadence_get_persistent_key(
 /// takes (matching the C++ shim's `*static_cast<std::string*>(persistentKey)`).
 #[no_mangle]
 pub unsafe extern "C" fn cadence_decrypt_context(self_: *mut c_void, persistent_key: *mut c_void) -> *mut c_void {
+    cadence_decrypt_context_type(self_, persistent_key, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cadence_decrypt_context_type(
+    self_: *mut c_void,
+    persistent_key: *mut c_void,
+    ty: c_int,
+) -> *mut c_void {
     if persistent_key.is_null() {
         return std::ptr::null_mut();
     }
-    let ty: c_int = 0;
     let flag: bool = false;
     box_shared(sys::decrypt_context(self_, persistent_key as *const StdString, &ty, &flag).sp)
 }
